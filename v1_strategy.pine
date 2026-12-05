@@ -1,0 +1,76 @@
+//@version=6
+strategy("Trend Pullback v1", overlay=true, initial_capital=10000, default_qty_type=strategy.percent_of_equity, default_qty_value=10, commission_type=strategy.commission.percent, commission_value=0.1, slippage=2, pyramiding=0, calc_on_every_tick=false, process_orders_on_close=false)
+
+// ───── Inputs ─────
+grpT = "Trend & Pullback"
+emaSlowLen = input.int(200, "Trend EMA length", minval=1, group=grpT)
+emaFastLen = input.int(21, "Pullback EMA length", minval=1, group=grpT)
+pbLookback = input.int(3, "Pullback lookback (bars)", minval=1, group=grpT)
+
+grpM = "Momentum"
+rsiLen = input.int(14, "RSI length", minval=2, group=grpM)
+rsiMid = input.float(50.0, "RSI midline", minval=1, maxval=99, group=grpM)
+
+grpR = "Risk"
+atrLen = input.int(14, "ATR length", minval=1, group=grpR)
+slMult = input.float(1.5, "Stop-loss (x ATR)", minval=0.1, step=0.1, group=grpR)
+tpMult = input.float(3.0, "Take-profit (x ATR)", minval=0.1, step=0.1, group=grpR)
+
+grpD = "Direction"
+allowLong = input.bool(true, "Allow longs", group=grpD)
+allowShort = input.bool(true, "Allow shorts", group=grpD)
+
+// ───── Pure signal layer (no strategy.* calls; reused verbatim by the indicator export) ─────
+bullEngulf(float o, float c, float o1, float c1) => c > o and c1 < o1 and c >= o1 and o <= c1
+bearEngulf(float o, float c, float o1, float c1) => c < o and c1 > o1 and c <= o1 and o >= c1
+
+// Returns [longSig, shortSig, emaSlow, emaFast]; every ta.* call runs unconditionally on each bar.
+signals(int slowLen, int fastLen, int lookback, int rLen, float rMid) =>
+    emaS = ta.ema(close, slowLen)
+    emaF = ta.ema(close, fastLen)
+    r = ta.rsi(close, rLen)
+    rsiUp = ta.crossover(r, rMid)
+    rsiDn = ta.crossunder(r, rMid)
+    touchedFromAbove = ta.lowest(low - emaF, lookback) <= 0
+    touchedFromBelow = ta.highest(high - emaF, lookback) >= 0
+    longSig = close > emaS and touchedFromAbove and bullEngulf(open, close, open[1], close[1]) and rsiUp
+    shortSig = close < emaS and touchedFromBelow and bearEngulf(open, close, open[1], close[1]) and rsiDn
+    [longSig, shortSig, emaS, emaF]
+
+// dir = 1 long, -1 short. Returns [stop, target] anchored to the signal-bar reference price.
+bracket(float ref, float atrVal, float slM, float tpM, int dir) =>
+    [ref - dir * slM * atrVal, ref + dir * tpM * atrVal]
+
+[longSig, shortSig, emaSlow, emaFast] = signals(emaSlowLen, emaFastLen, pbLookback, rsiLen, rsiMid)
+atrVal = ta.atr(atrLen)
+
+// ───── Execution layer (only place strategy.* is called) ─────
+flat = strategy.position_size == 0
+goLong = barstate.isconfirmed and flat and allowLong and longSig
+goShort = barstate.isconfirmed and flat and allowShort and shortSig and not goLong
+
+var float slLvl = na
+var float tpLvl = na
+
+if goLong
+    [s, t] = bracket(close, atrVal, slMult, tpMult, 1)
+    slLvl := s
+    tpLvl := t
+    strategy.entry("Long", strategy.long)
+    strategy.exit("Long X", "Long", stop=slLvl, limit=tpLvl)
+
+if goShort
+    [s, t] = bracket(close, atrVal, slMult, tpMult, -1)
+    slLvl := s
+    tpLvl := t
+    strategy.entry("Short", strategy.short)
+    strategy.exit("Short X", "Short", stop=slLvl, limit=tpLvl)
+
+// ───── Visuals ─────
+showLvls = strategy.position_size != 0 or goLong or goShort
+plot(emaSlow, "Trend EMA", color.new(color.gray, 0), 2)
+plot(emaFast, "Pullback EMA", color.new(color.orange, 0), 1)
+plot(showLvls ? slLvl : na, "Stop-loss", color.red, 2, plot.style_linebr)
+plot(showLvls ? tpLvl : na, "Take-profit", color.green, 2, plot.style_linebr)
+plotshape(goLong, "Long entry", shape.triangleup, location.belowbar, color.green, size=size.small)
+plotshape(goShort, "Short entry", shape.triangledown, location.abovebar, color.red, size=size.small)
