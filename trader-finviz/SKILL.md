@@ -9,9 +9,10 @@ description: >-
   Finviz filter codes (the part after f= in a screener URL) or a whole
   screener URL pasted from the browser. Use when the user says "run a finviz
   screen", "finviz", "screen on finviz", "unusual volume", "top gainers on
-  finviz", or pastes a finviz.com screener link. Also wraps trader-entry,
-  trader-exit, trader-alerts and trader-timemachine (livebars.py) so they
-  read live Finviz Elite bars instead of delayed Yahoo bars.
+  finviz", or pastes a finviz.com screener link. Also wraps trader-scanner,
+  trader-news, trader-entry, trader-exit, trader-alerts and
+  trader-timemachine (livebars.py) so they read Finviz Elite data instead of
+  delayed Yahoo data.
 argument-hint: "[filter codes | --url URL] [--order -volume] [--pages N]"
 ---
 
@@ -32,25 +33,32 @@ Signals go in `--signal`, not the filters: `ta_topgainers`, `ta_toplosers`,
 `ta_unusualvolume`, `ta_newhigh`. Sort with `--order=` (write it with `=`, since the value starts with `-`; e.g. `-change`,
 `-volume`, `-relativevolume`).
 
-## Live charts for the other trader skills
+## Finviz Elite data for the other trader skills
 
-`livebars.py` runs any trader skill with Finviz Elite as its live chart source.
-Use it for trader-entry, trader-exit, trader-alerts and trader-timemachine
-whenever an Elite token is set:
+`livebars.py` runs any trader skill with Finviz Elite as its data source. Always
+run trader-scanner, trader-news, trader-entry, trader-exit, trader-alerts and
+trader-timemachine through it (the rule is in CLAUDE-rule.md, copied to
+~/.claude/CLAUDE.md):
 
 ```bash
 L="${CLAUDE_SKILL_DIR}/livebars.py"
+python3 "$L" ~/.claude/skills/trader-scanner/scan.py daily --symbols S,DOCU,MU
+python3 "$L" ~/.claude/skills/trader-news/news.py --tickers MU --hours 12
 python3 "$L" ~/.claude/skills/trader-entry/entry.py check MU
 python3 "$L" ~/.claude/skills/trader-exit/exit.py plan --write
 python3 "$L" ~/.claude/skills/trader-alerts/alerts.py quote MU
 python3 "$L" ~/.claude/skills/trader-timemachine/timemachine.py run --until 15:55
 ```
 
-It answers their 1-minute / 5-minute bars (1 or 5 days) and the alerts' quote
-from Finviz Elite, regular session only; 60-day history stays on Yahoo. A
-`[livebars] live bars from Finviz Elite` line on stderr confirms the source
-(the skills' own output still says "Yahoo": that label is hard-coded). With no
-token, or if Finviz fails, it falls back to Yahoo and says so.
+What it answers from Finviz Elite: 1- and 5-minute bars, daily bars, the
+alerts' quote, the scanner's batches (up to 300 symbols a run; for a whole-market
+scan, screen with finviz.py first) and the news headlines. Regular session only.
+The Time Machine's 60-day 5-minute history stays on Yahoo (Finviz keeps ~15 days).
+
+A `[finviz-data] market data from Finviz Elite` line on stderr confirms the
+source (the skills' own output still says "Yahoo": that label is hard-coded).
+With no token, or if Finviz fails, it falls back to Yahoo and says so.
+`TRADER_DATA=yahoo` forces Yahoo for one run.
 
 Notes:
 - Elite: the token is read from the FINVIZ_AUTH environment variable, else
