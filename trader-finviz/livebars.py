@@ -116,6 +116,9 @@ def chart_result(sym, interval, rng, tok):
                 if OPEN <= r[0].time() < CLOSE]
     elif interval == "1d":
         bars = finviz_rows(sym, "d", tok)
+        now = dt.datetime.now(NY)
+        if now.time() < OPEN:      # before the open Finviz already has a pre-market-only bar for today
+            bars = [b for b in bars if b[0].date() < now.date()]
         step = None
     else:
         raise RuntimeError("interval %s not covered" % interval)
