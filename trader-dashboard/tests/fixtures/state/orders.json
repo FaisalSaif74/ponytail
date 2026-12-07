@@ -1,0 +1,20 @@
+{
+ "created_by": "trader-budget",
+ "created_at": "2026-12-07T14:50:00Z",
+ "orders": [
+  {
+   "symbol": "META",
+   "side": "buy",
+   "qty": "2",
+   "type": "market",
+   "order_class": "bracket",
+   "take_profit_limit_price": "656.00",
+   "stop_loss_stop_price": "632.00",
+   "plan": {
+    "entry": 640.0,
+    "stop": 632.0,
+    "target": 656.0
+   }
+  }
+ ]
+}
