@@ -21,6 +21,14 @@ work around the one moment that matters, your yes:
             first-out and appends each closed trade to trader/journal.csv.
   flatten   builds a sell ticket that closes a symbol's open position by
             flat_by. It still goes through trader-risk and your yes.
+
+Options (OCC symbols like MU261211P00660000, from trader-budget --instrument
+option): long Calls and Puts on the Alpaca PAPER account only. The ticket is a
+day limit order at the bid/ask midpoint, buy to open, and shows the whole
+premium as the max loss, the break-even and the 3:50 p.m. forced close; it still
+needs your explicit yes. Fills count 100 shares a contract; a sell to close
+writes the trade to trader/journal.csv with the underlying as the ticker.
+flatten --symbol <OCC> [--limit MID] closes it (sell to close).
   log       prints today's decisions.
 
     python3 ticket.py show                    # every order, READY or not
@@ -47,7 +55,7 @@ import sys
 ALPACA_FIELDS = ("symbol", "side", "qty", "notional", "type", "time_in_force", "limit_price",
                  "stop_price", "trail_price", "trail_percent", "extended_hours", "client_order_id",
                  "order_class", "take_profit_limit_price", "stop_loss_stop_price",
-                 "stop_loss_limit_price", "advanced_instructions")
+                 "stop_loss_limit_price", "advanced_instructions", "position_intent")
 STRING_FIELDS = ("qty", "notional", "limit_price", "stop_price", "trail_price", "trail_percent",
                  "take_profit_limit_price", "stop_loss_stop_price", "stop_loss_limit_price")
 TIF_WORDS = {"day": "good for today", "gtc": "good until canceled", "opg": "at the open",
@@ -189,6 +197,26 @@ def _p(v):
     return "%.2f" % float(v)
 
 
+OCC_RE = re.compile(r"^([A-Z]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{8})$")
+
+
+def occ_parts(sym):
+    """'MU261211P00660000' -> ('MU', '2026-12-11', 'Put', 660.0), or None for a stock."""
+    m = OCC_RE.match(str(sym or "").replace(" ", "").upper())
+    if not m:
+        return None
+    root, yy, mm, dd, cp, k = m.groups()
+    return root, "20%s-%s-%s" % (yy, mm, dd), "Call" if cp == "C" else "Put", int(k) / 1000.0
+
+
+def is_option(order):
+    return occ_parts(order.get("symbol")) is not None
+
+
+def multiplier(sym):
+    return 100 if occ_parts(sym) else 1
+
+
 def is_bracket(order):
     oc = str(order.get("order_class") or "").lower()
     legs = order.get("take_profit_limit_price") is not None or order.get("stop_loss_stop_price") is not None
@@ -196,7 +224,12 @@ def is_bracket(order):
 
 
 def max_loss(order):
-    """(dollars, stop) lost if the stop fills exactly at the stop, or (None, stop)."""
+    """(dollars, stop) lost if the stop fills exactly at the stop, or (None, stop).
+    A long option: the whole premium (qty x limit x 100), stop = the underlying's stop level."""
+    if is_option(order):
+        q, lim = _f(order.get("qty")), _f(order.get("limit_price"))
+        plan = order.get("plan") or {}
+        return (round(q * lim * 100, 2) if q and lim else None), _f(plan.get("underlying_stop"))
     stop = _f(order.get("stop_loss_stop_price")) or _f((order.get("plan") or {}).get("stop"))
     q = _f(order.get("qty"))
     if not stop or not q:
@@ -220,6 +253,29 @@ def plain_parts(order):
     sym = order.get("symbol", "?")
     typ = str(order.get("type", "market"))
     tif = TIF_WORDS.get(str(order.get("time_in_force", "day")), order.get("time_in_force"))
+    occ = occ_parts(sym)
+    if occ:
+        plan = order.get("plan") or {}
+        q = _str_num(order.get("qty"))
+        intent = str(order.get("position_intent") or ("buy_to_open" if side == "BUY" else "sell_to_close"))
+        how = ("limit %s" % _p(order["limit_price"])) if typ == "limit" and order.get("limit_price") else typ
+        if plan.get("bid") is not None and plan.get("ask") is not None and typ == "limit":
+            how += " (bid %s / ask %s, midpoint %s)" % (_p(plan["bid"]), _p(plan["ask"]),
+                                                         _p((float(plan["bid"]) + float(plan["ask"])) / 2))
+        parts = ["%s %s %s contract%s of %s %s %g %s, expires %s (%s), %s, %s" % (
+            side, "TO OPEN" if intent.endswith("open") else "TO CLOSE",
+            q, "" if q == "1" else "s", sym, occ[0], occ[3], occ[2], occ[1], "100 shares each", how, tif)]
+        loss, stop = max_loss(order)
+        if side == "BUY" and loss is not None:
+            parts.append("max loss %s: the whole premium (%s x %s x 100)" % (_money(loss), q, _p(order["limit_price"])))
+        if plan.get("break_even") is not None:
+            parts.append("break-even %s at expiration" % _p(plan["break_even"]))
+        if plan.get("underlying_stop") is not None:
+            parts.append("exit if %s hits %s (stop) or %s (target)" % (
+                plan.get("underlying") or occ[0], _p(plan["underlying_stop"]),
+                _p(plan["underlying_target"]) if plan.get("underlying_target") is not None else "-"))
+        parts.append("forced close by %s ET" % (plan.get("flat_by") or "15:50"))
+        return parts
     if is_bracket(order):
         how = "limit %s" % _p(order["limit_price"]) if typ == "limit" and order.get("limit_price") else typ
         parts = ["%s %s %s, %s, %s" % (side, _str_num(order.get("qty")), sym, how, tif)]
@@ -326,7 +382,7 @@ def risk_verdict(risk, fp, today):
     return None, "this exact order was not in the last risk check (it changed or is new); run check.py again"
 
 
-def status_of(order, risk, state, today):
+def status_of(order, risk, state, today, paper=True):
     """(ready, label, risk_result)"""
     fp = fingerprint(order)
     rv, why = risk_verdict(risk, fp, today)
@@ -334,6 +390,8 @@ def status_of(order, risk, state, today):
         return False, "NOT READY: " + why, None
     if rv.get("verdict") != "PASS":
         return False, "BLOCKED by trader-risk: " + "; ".join(rv.get("reasons", [])), rv
+    if is_option(order) and str(order.get("side", "")).lower() == "buy" and not paper:
+        return False, "NOT READY: option orders go to the Alpaca PAPER account only (\"paper\": true)", rv
     rec = latest(state, fp, today)
     if rec:
         st = rec.get("status")
@@ -353,7 +411,7 @@ def kind_of(order, rv):
 # ---------------------------------------------------------------- rendering
 
 def render(order, idx, total, cfg, risk, state, today):
-    ready, label, rv = status_of(order, risk, state, today)
+    ready, label, rv = status_of(order, risk, state, today, cfg.get("paper", True))
     broker = str(cfg.get("broker", "alpaca")).lower()
     paper = cfg.get("paper", True)
     acct = "PAPER account" if paper else "LIVE ACCOUNT, REAL MONEY"
@@ -369,7 +427,7 @@ def render(order, idx, total, cfg, risk, state, today):
         lines.append("  Claude drafts this with the Interactive Brokers connector. IBKR sends it to your")
         lines.append("  IBKR account, and it only goes to the market after you approve it there.")
     else:
-        lines.append("  Claude will call place_stock_order with exactly:")
+        lines.append("  Claude will call %s with exactly:" % tool_name(order))
         for l in json.dumps(tool_input(order), indent=2).splitlines():
             lines.append("    " + l)
         if is_bracket(order):
@@ -382,12 +440,19 @@ def render(order, idx, total, cfg, risk, state, today):
     return "\n".join(lines), ready
 
 
+def tool_name(order):
+    """The Alpaca call: place_stock_order for a stock; an option goes as the same order body to
+    POST /v2/orders on the paper API (or the Alpaca MCP server's option order tool)."""
+    return "place_option_order (Alpaca paper, POST /v2/orders)" if is_option(order) else "place_stock_order"
+
+
 def ticket_json(order, idx, cfg, risk, state, today):
-    ready, label, rv = status_of(order, risk, state, today)
+    ready, label, rv = status_of(order, risk, state, today, cfg.get("paper", True))
     loss, stop = max_loss(order)
     return {"index": idx, "ready": ready, "status": label, "plain": plain(order),
             "fingerprint": fingerprint(order), "paper": bool(cfg.get("paper", True)),
-            "broker": cfg.get("broker", "alpaca"), "tool": "place_stock_order",
+            "broker": cfg.get("broker", "alpaca"), "tool": tool_name(order).split(" ")[0],
+            "instrument": "option" if is_option(order) else "stock",
             "tool_input": tool_input(order), "why": order.get("why", ""),
             "bracket": is_bracket(order), "max_loss": loss, "stop": stop}
 
@@ -407,7 +472,7 @@ def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date):
     qty, price = float(qty), float(price)
     if qty <= 0 or price <= 0:
         raise TicketError("a fill needs a positive qty and price")
-    cost = round(qty * price, 2)
+    cost = round(qty * price * multiplier(symbol), 2)     # an option contract is 100 shares' worth
     pos = None
     for p in pf.setdefault("positions", []):
         if str(p.get("ticker", "")).upper() == symbol:
@@ -456,7 +521,7 @@ def log_fill(state_path, now, today, symbol, side, qty, price):
 # ---------------------------------------------------------------- the journal
 
 JOURNAL_COLS = ["date", "ticker", "entry_time", "exit_time", "setup", "spy_trend", "entry_price", "exit_price",
-                "pnl", "r_multiple", "exit_reason", "shares", "stop_price"]
+                "pnl", "r_multiple", "exit_reason", "shares", "stop_price", "instrument", "option_symbol"]
 
 
 def _hhmm(iso):
@@ -474,7 +539,14 @@ def journal_close(state_path, journal_path, plan_path, now, symbol, qty, price, 
     placed = [r for r in state.get("orders", []) if r.get("status") == "placed" and r.get("side") == "buy"
               and r.get("symbol") == sym and r.get("stop") is not None]
     plan = read_json(plan_path, "plan", required=False) or {}
-    if str(plan.get("symbol", "")).upper() != sym:
+    occ = occ_parts(sym)
+    mult = 100 if occ else 1
+    if occ:   # an option: the plan's contract; stop and target are its mapped option prices
+        po = plan.get("option") if isinstance(plan.get("option"), dict) else {}
+        plan = dict(plan, stop=po.get("stop_premium"), target=po.get("target_premium")) \
+            if str(po.get("symbol", "")).upper() == sym else {}
+        placed = []
+    elif str(plan.get("symbol", "")).upper() != sym:
         plan = {}
     exit_iso = ny_iso(now)
     rows = []
@@ -489,11 +561,13 @@ def journal_close(state_path, journal_path, plan_path, now, symbol, qty, price, 
         stop = _f(placed[-1].get("stop")) if placed else None
         stop = stop or _f(plan.get("stop"))
         target = _f(plan.get("target"))
-        pnl = round((price - entry) * take, 2)
+        pnl = round((price - entry) * take * mult, 2)
         r_mult = round((price - entry) / (entry - stop), 2) if stop and entry > stop else ""
         why = reason or ("stop" if stop and price <= stop + 0.005 else
                          "target" if target and price >= target - 0.005 else "manual")
-        rows.append({"date": to_eastern(now).date().isoformat(), "ticker": sym, "entry_time": _hhmm(b.get("at")),
+        rows.append({"date": to_eastern(now).date().isoformat(), "ticker": occ[0] if occ else sym,
+                     "instrument": "option" if occ else "stock", "option_symbol": sym if occ else "",
+                     "entry_time": _hhmm(b.get("at")),
                      "exit_time": _hhmm(exit_iso), "setup": setup or plan.get("setup") or "unknown",
                      "spy_trend": spy_trend or "unknown", "entry_price": "%.2f" % entry, "exit_price": "%.2f" % price,
                      "pnl": "%.2f" % pnl, "r_multiple": r_mult, "exit_reason": why, "shares": _str_num(take),
@@ -503,6 +577,8 @@ def journal_close(state_path, journal_path, plan_path, now, symbol, qty, price, 
         if d:
             os.makedirs(d, exist_ok=True)
         new = not os.path.exists(journal_path) or os.path.getsize(journal_path) == 0
+        if not new:
+            _widen_journal(journal_path)
         with open(journal_path, "a", newline="", encoding="utf-8") as fh:
             w = csv.DictWriter(fh, fieldnames=JOURNAL_COLS)
             if new:
@@ -510,6 +586,23 @@ def journal_close(state_path, journal_path, plan_path, now, symbol, qty, price, 
             w.writerows(rows)
         write_json(state_path, state)
     return rows
+
+
+def _widen_journal(path):
+    """An older journal.csv without the newer columns gets them (blank) before a row is appended."""
+    with open(path, newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+        head = rows and list(rows[0]) or None
+    if head is None:
+        with open(path, newline="", encoding="utf-8") as fh:
+            head = next(csv.reader(fh), [])
+    if head == JOURNAL_COLS:
+        return
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=JOURNAL_COLS + [c for c in head if c not in JOURNAL_COLS],
+                           extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
 
 
 def _journal(a, now, symbol, side, qty, price):
@@ -594,7 +687,7 @@ def cmd_approve(a):
     if str(cfg.get("broker", "alpaca")).lower() == "ibkr":
         print("Now draft it with the Interactive Brokers connector; approve it in your IBKR account.")
     else:
-        print("Now call place_stock_order with exactly:")
+        print("Now call %s with exactly:" % tool_name(order))
         print(json.dumps(tool_input(order), indent=2))
         print("Claude's card shows Allow once / Deny. Then: ticket.py result --index %d --status "
               "placed|denied|failed" % a.index)
@@ -683,6 +776,14 @@ def cmd_flatten(a):
     order = {"symbol": sym, "side": "sell", "qty": _str_num(qty), "type": "market", "time_in_force": "day",
              "why": "flat by %s New York: closes the %s day trade before the close (qty from %s)"
              % (flat_by, sym, source)}
+    occ = occ_parts(sym)
+    if occ:
+        flat_by = min(cfg.get("option_flat_by") or "15:50", (plan.get("flat_by") or "15:50"))
+        order.update(position_intent="sell_to_close",
+                     why="forced close by %s New York: sells to close %s %s contract%s (qty from %s)"
+                     % (flat_by, _str_num(qty), sym, "" if qty == 1 else "s", source))
+        if a.limit:
+            order.update(type="limit", limit_price="%.2f" % float(a.limit))
     old = read_json(a.orders, "orders", required=False)
     replaced = len(old.get("orders", [])) if isinstance(old, dict) else 0
     doc = {"created_by": "trader-broker", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "status": "proposed",
@@ -781,7 +882,8 @@ def main(argv=None):
     journal_args(p)
     p = sub.add_parser("flatten", help="a sell ticket that closes a symbol's position by flat_by")
     p.add_argument("--symbol", required=True)
-    p.add_argument("--qty", help="shares you hold, from get_open_position (default: trader/portfolio.json)")
+    p.add_argument("--qty", help="shares (or contracts) you hold, from get_open_position (default: trader/portfolio.json)")
+    p.add_argument("--limit", help="an option's sell-to-close limit, the bid/ask midpoint now (default: market)")
     p.add_argument("--orders", default="trader/orders.json", help="where the ticket is written")
     p.add_argument("--portfolio", default="trader/portfolio.json")
     p.add_argument("--plan", default="trader/plan.json")

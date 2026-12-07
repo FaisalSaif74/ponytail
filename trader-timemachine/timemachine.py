@@ -346,7 +346,7 @@ def pct(a, q):
     return a[min(len(a) - 1, int(q * len(a)))]
 
 
-def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=2, side="buy"):
+def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=2, side="buy", raw=False):
     """Monte Carlo replays of bars k+1..last. Same draws and order as the reel's sim.py."""
     long = side == "buy"
     risk = (entry - stop) if long else (stop - entry)
@@ -421,6 +421,95 @@ def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=
         "p95_close": round(pct(srt, 0.95), 2), "avg_R": round(statistics.mean(Rs), 3),
         "r_at_target": r_target, "band_paths": BAND_PATHS, "bands": bands, "sample_paths": paths,
         "hist": {"lo": round(lo_, 2), "hi": round(hi_, 2), "bins": bins},
+        **({"_raw": (outcomes, closes)} if raw else {}),
+    }
+
+
+# --- black-scholes (identical in trader-exit and trader-timemachine; a test keeps them equal) ---
+def _ncdf(x):
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def bs_price(kind, s, k, t_years, iv, r=0.04):
+    """Black-Scholes value of a call ("call") or put ("put"). At or past expiry: the intrinsic value."""
+    if t_years <= 0 or not iv or iv <= 0:
+        return max(0.0, s - k) if kind == "call" else max(0.0, k - s)
+    v = iv * math.sqrt(t_years)
+    d1 = (math.log(s / k) + (r + 0.5 * iv * iv) * t_years) / v
+    d2 = d1 - v
+    if kind == "call":
+        return s * _ncdf(d1) - k * math.exp(-r * t_years) * _ncdf(d2)
+    return k * math.exp(-r * t_years) * _ncdf(-d2) - s * _ncdf(-d1)
+
+
+def implied_vol(kind, s, k, t_years, price, r=0.04):
+    """The volatility that makes Black-Scholes match price (bisection), or None if no volatility can."""
+    lo, hi = 1e-4, 8.0
+    if t_years <= 0 or not bs_price(kind, s, k, t_years, lo, r) - 1e-9 <= price <= bs_price(kind, s, k, t_years, hi, r):
+        return None
+    for _ in range(80):
+        mid = (lo + hi) / 2
+        if bs_price(kind, s, k, t_years, mid, r) < price:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def option_value(opt, s, minutes_to_expiry, s_ref, minutes_ref):
+    """The option's price if the underlying is at s with minutes_to_expiry left. The volatility is the one
+    the market's mid implies at (s_ref, minutes_ref), so the model starts exactly at the mid and its time
+    value decays from there. Never under the intrinsic value or 0.01. With no volatility that fits (or no
+    IV and no quote to fit), delta and gamma from the mid."""
+    kind, k, mid = opt["type"], float(opt["strike"]), float(opt["mid"])
+    intrinsic = max(0.0, s - k) if kind == "call" else max(0.0, k - s)
+    y = lambda m: max(m, 0) / (365.0 * 24 * 60)
+    iv = implied_vol(kind, s_ref, k, y(minutes_ref), mid)
+    if iv:
+        v = bs_price(kind, s, k, y(minutes_to_expiry), iv)
+    else:
+        d, g = float(opt.get("delta") or 0), float(opt.get("gamma") or 0)
+        v = mid + d * (s - s_ref) + 0.5 * g * (s - s_ref) ** 2
+    if minutes_to_expiry <= 0:
+        return round(intrinsic, 4)
+    return round(max(v, intrinsic, 0.01), 4)
+# --- end black-scholes ---
+
+
+def option_odds(outcomes, closes, plan, until_min):
+    """The option's probability of profit from the same replays. A replay that touched the stock's stop or
+    target exits at the plan's mapped option price there; one still open at the forced close (until_min,
+    3:50 p.m.) is valued with Black-Scholes at that close price and the time left to expiry, anchored to
+    the plan's mid. Profit = worth more than the limit paid."""
+    o = plan["option"]
+    paid = float(o["limit"])
+    opt = dict(o, mid=paid)
+    expiry = datetime.datetime.combine(datetime.date.fromisoformat(o["expiration"]), datetime.time(16, 0))
+    day = datetime.date.fromisoformat(plan["date"])
+    at = lambda minutes: (expiry - datetime.datetime.combine(day, datetime.time(0, 0))
+                          - datetime.timedelta(minutes=minutes)).total_seconds() / 60.0
+    m_entry = at(OPEN_MIN + 5 * (plan["entry_bar"] + 1))
+    m_close = at(until_min)
+    s0 = float(o.get("underlying_entry") or plan["entry"])
+    values = []
+    for out, px in zip(outcomes, closes):
+        if out == "target":
+            values.append(float(o["target_premium"]))
+        elif out == "stop":
+            values.append(float(o["stop_premium"]))
+        else:
+            values.append(option_value(opt, px, m_close, s0, m_entry))
+    pnl = [(v - paid) * 100 for v in values]
+    n = float(len(values))
+    srt = sorted(values)
+    be = float(o["break_even"])
+    beyond = sum(1 for p in closes if (p > be if o["type"] == "call" else p < be))
+    return {
+        "contract": o["symbol"], "limit": paid, "p_profit": round(sum(1 for x in pnl if x > 0) / n, 4),
+        "avg_pnl_per_contract": round(statistics.mean(pnl), 2), "median_value": round(pct(srt, 0.5), 2),
+        "p5_value": round(pct(srt, 0.05), 2), "p95_value": round(pct(srt, 0.95), 2),
+        "break_even": be, "p_beyond_break_even": round(beyond / n, 4),
+        "minutes_to_expiry_at_close": int(m_close),
     }
 
 
@@ -588,6 +677,8 @@ def normalize_plan(raw, src="flags"):
         "opening_range": dict(orng, minutes=or_min) if isinstance(orng, dict) else {"minutes": or_min},
         "stop_rule": str(raw.get("stop_rule") or "auto"), "interval": "5m",
         "flat_by": raw.get("flat_by"), "from": src,
+        "instrument": raw.get("instrument") or "stock",
+        "option": raw.get("option") if isinstance(raw.get("option"), dict) else None,
     }
 
 
@@ -696,7 +787,11 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
     k = plan["entry_bar"]
     early = plan["date"] in NYSE_EARLY_CLOSE
     end_min = EARLY_MIN if early else CLOSE_MIN
-    until_min = end_min if until is None else parse_clock(until, "--until")
+    if until is None and plan.get("option") and plan.get("flat_by"):
+        until = plan["flat_by"]          # an option plan is closed by 3:50 p.m.: replay to then
+        if (parse_clock(until, "flat_by") - OPEN_MIN) % 5:
+            until = None
+    until_min = end_min if until is None else min(parse_clock(until, "--until"), end_min)
     if (until_min - OPEN_MIN) % 5 or until_min > end_min:
         raise TMError("--until must be on the 5-minute grid and no later than %s%s"
                       % (clock12(end_min), " (an early close)" if early else ""))
@@ -721,7 +816,11 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
         raise TMError("only %d full session(s) of %s before %s in the data; the time machine needs at least %d"
                       % (len(sessions), sym, plan["date"], MIN_SESSIONS))
     pool = build_pool(sessions)
-    mc = simulate(pool, plan["entry"], plan["stop"], plan["target"], k, last, replays, seed, window, plan["side"])
+    mc = simulate(pool, plan["entry"], plan["stop"], plan["target"], k, last, replays, seed, window, plan["side"],
+                  raw=bool(plan.get("option")))
+    raw_out = mc.pop("_raw", None)
+    if raw_out:
+        mc["option"] = option_odds(raw_out[0], raw_out[1], plan, until_min)
     mc = dict(mc, until=clock24(until_min), pool_sessions=len(sessions), pool_from=sessions[0][0],
               pool_to=sessions[-1][0],
               band_times=[clock24(OPEN_MIN + 5 * (j + 1)) for j in range(k, last + 1)])
@@ -786,6 +885,19 @@ def report(doc):
         % (m["avg_R"], p["risk_per_share"], ("+%g" % m["r_at_target"]), ),
         "",
     ]
+    if m.get("option"):
+        o, po = m["option"], p["option"]
+        lines += [
+            "Option %s (%s %g %s, expires %s), bought at %.2f:" % (
+                o["contract"], po["underlying"], po["strike"], po["type"].title(), po["expiration"], o["limit"]),
+            "  probability of profit  %s  stop and target exits at the plan's option prices, the rest valued "
+            "at %s" % (pc(o["p_profit"]), until),
+            "  average P&L            %+.2f a contract; value at the exit: median %.2f, 90 %% between %.2f and %.2f"
+            % (o["avg_pnl_per_contract"], o["median_value"], o["p5_value"], o["p95_value"]),
+            "  past break-even        %s of the %s prices are beyond %.2f (the break-even at expiration)"
+            % (pc(o["p_beyond_break_even"]), until, o["break_even"]),
+            "",
+        ]
     if h.get("rule"):
         ru = h["rule"]
         stop_words = {"or_mid": "opening-range midpoint", "or_low": "opening-range low",

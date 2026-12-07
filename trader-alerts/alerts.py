@@ -455,9 +455,10 @@ def evaluate(rules, quotes, status, state, now_utc):
                 msg += (", the market closes at %s." % status["closes"]) if status["open"] else \
                     ", the market has closed."
                 sym = str(r.get("symbol") or "").upper()
+                close_sym = str(r.get("flatten_symbol") or sym).upper()
                 if sym:
                     msg += (" If %s is still open, close it: trader-broker flatten --symbol %s builds the sell "
-                            "ticket, then trader-risk and your yes." % (sym, sym))
+                            "ticket, then trader-risk and your yes." % (close_sym, close_sym))
                 rings.append({"id": rid, "symbol": sym, "message": msg})
                 rung[rid] = stamp
             continue
@@ -470,7 +471,7 @@ def evaluate(rules, quotes, status, state, now_utc):
             hit = p >= r["price"] if typ == "above" else p <= r["price"]
             if hit and rid not in rung:
                 word = "at or above" if typ == "above" else "at or below"
-                label = {"stop": "stop", "target": "target"}.get(r["type"], "alert level")
+                label = r.get("role") or {"stop": "stop", "target": "target"}.get(r["type"], "alert level")
                 rings.append({"id": rid, "symbol": sym, "message": "%s %s $%.2f: %s your %s $%s%s."
                               % (sym, "is" if status["open"] else "last", p, word, label, _n(r["price"]),
                                  (" (" + r["note"] + ")") if r.get("note") else "")})
@@ -502,19 +503,30 @@ def rules_from_plan(plan, cfg_flat_by=None):
     if not isinstance(plan, dict) or not plan.get("symbol"):
         raise AlertError("the plan has no symbol (run trader-exit first)")
     sym = str(plan["symbol"]).upper()
+    bear = plan.get("direction") == "bear" or str(plan.get("side") or "buy").lower() == "sell"
+    opt = plan.get("option") if isinstance(plan.get("option"), dict) else None
     out = []
     for key, typ, word in (("stop", "stop", "plan stop"), ("target", "target", "plan target")):
         v = plan.get(key)
         if not isinstance(v, (int, float)) or v <= 0:
             raise AlertError("the plan has no %s (run trader-exit)" % key)
         label = plan.get("%s_label" % key)
-        out.append({"id": "%s-plan-%s" % (sym.lower(), key), "symbol": sym, "type": typ, "price": float(v),
-                    "note": word + (": " + label if label else "")})
+        rule = {"id": "%s-plan-%s" % (sym.lower(), key), "symbol": sym, "type": typ, "price": float(v),
+                "note": word + (": " + label if label else "")}
+        if bear:      # a Put: the stock rising to the stop, falling to the target
+            rule.update(type="above" if key == "stop" else "below", role=key)
+        if opt:
+            rule["note"] += "; exit the %s %s" % (opt.get("symbol"), (opt.get("type") or "option").title())
+        out.append(rule)
     flat = plan.get("flat_by") or cfg_flat_by or "15:55"
     if _hhmm(flat) is None:
         raise AlertError("the plan's flat_by %r is not a time like 15:55" % flat)
-    out.append({"id": "%s-flat-by" % sym.lower(), "symbol": sym, "type": "time", "at": flat,
-                "label": "flat by close", "before_close": True})
+    flat_rule = {"id": "%s-flat-by" % sym.lower(), "symbol": sym, "type": "time", "at": flat,
+                 "label": "flat by close", "before_close": True}
+    if opt:       # options: the mandatory 3:50 p.m. forced close
+        flat_rule.update(at=min(flat, "15:50"), label="forced close for the %s option" % opt.get("symbol"),
+                         flatten_symbol=opt.get("symbol"))
+    out.append(flat_rule)
     if plan.get("date"):
         for r in out:
             r["date"] = str(plan["date"])

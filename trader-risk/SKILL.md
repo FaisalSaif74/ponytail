@@ -63,7 +63,8 @@ batch that is fine order by order but breaks a limit together is caught.
 | check | blocks when |
 | --- | --- |
 | format | no symbol, side not buy or sell, both or neither of qty and notional, a notional order that is not market + day (Alpaca's rule), a limit order with no limit price; a bracket that is not whole shares, not `day` or `gtc`, or misses its stop-loss or take-profit |
-| asset | an option symbol while `allow_options` is false; crypto or anything that is not a US stock or ETF ticker |
+| asset | an option symbol unless `allow_options` is true, `--instrument option` is given, or the order's plan comes from `trader-exit --instrument option`; crypto or anything that is not a US stock or ETF ticker |
+| option | (option entries) not a buy to open (no writing), not a day limit order, not whole contracts, an expired contract, a spread over `max_option_spread_usd` ($0.05) or over `max_option_spread_pct` (5 %) of the mid, a limit outside the bid/ask, the whole premium (qty x limit x 100) over `max_loss_per_trade_usd`, a plan flat-by after 15:50, or an entry at or after the **3:50 p.m. ET forced close** |
 | short | a sell of more than you hold (`allow_short` false) |
 | blocked | (entries) the ticker is on the `blocked` list |
 | size | (entries) under `min_order_usd` or over `max_order_usd` |
@@ -183,5 +184,7 @@ treats a PASS as the user's yes.
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
   user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
   (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
+- No margin, short selling or leverage unless the config allows it and the user confirms. Options: long
+  Calls and long Puts only, through `--instrument option` (or `"allow_options": true`), on the Alpaca
+  paper account, with the user's explicit yes. Never written (sold to open) options.
 - Broker keys live in environment variables or the Claude Desktop config, never in the chat.

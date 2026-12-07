@@ -29,6 +29,15 @@ bigger loss at the same stop. Zero shares (the stop is too far away for your
 max loss) is a plain refusal: no order is written. So is a reward:risk under
 min_reward_risk (the price ran toward the target since the plan).
 
+Options (--instrument option, or a plan from trader-exit --instrument option): a long Call or a
+long Put, sized by the premium at risk. Nothing sits under a long option at the broker, so the whole
+premium is the max loss: contracts = floor of the smallest of max_loss_per_trade_usd, max_order_usd,
+the position cap and the cash, each over limit x 100 (the multiplier). The order is a limit at the
+plan's bid/ask midpoint, day only, buy to open; a spread over max_option_spread_usd ($0.05) or over
+max_option_spread_pct (5 %) of the mid is a refusal. Flat by 3:50 p.m. ET.
+
+    python3 size.py --instrument option --write
+
 Weights mode (kept from v1, no longer the headline): split a budget across a
 list of stocks by weight.
 
@@ -74,6 +83,9 @@ DEFAULTS = {
     "no_entries_before": "09:35",
     "no_entries_after": "15:15",
     "flat_by": "15:55",
+    "option_flat_by": "15:50",
+    "max_option_spread_usd": 0.05,
+    "max_option_spread_pct": 5.0,
     "fractional": False,
     "broker": "alpaca",
     "paper": True,
@@ -413,6 +425,138 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "cost": cost, "max_loss": loss, "flat_by": plan.get("flat_by") or c.get("flat_by"),
         "order_type": "limit" if limit is not None else "market", "refusal": refusal,
     }
+
+
+def size_option(plan, cfg, budget=None, limit=None, cash=None, today=None):
+    """One option plan + your rules -> the sizing in contracts (a dict). qty may be 0 (then a refusal)."""
+    c = dict(DEFAULTS)
+    c.update(cfg or {})
+    o = plan.get("option") if isinstance(plan, dict) else None
+    if not isinstance(o, dict) or not o.get("symbol"):
+        raise SizeError("the plan has no option contract: make one with trader-exit --instrument option")
+    if today and plan.get("date") and str(plan["date"]) != today:
+        raise SizeError("the plan is for %s and today is %s in New York: make a new plan with trader-exit"
+                        % (plan["date"], today))
+    under = str(plan.get("symbol") or o.get("underlying") or "").upper()
+    if under in {str(b).upper() for b in (c.get("blocked") or [])}:
+        raise SizeError("%s is on your blocked list" % under)
+    bid, ask = _f(o.get("bid")), _f(o.get("ask"))
+    lim = round_cent(limit if limit is not None else (o.get("limit") or ((bid or 0) + (ask or 0)) / 2.0))
+    if not lim or lim <= 0:
+        raise SizeError("the option plan has no price")
+    budget = float(budget if budget is not None else (c.get("budget") or 0))
+    if budget <= 0:
+        raise SizeError("no budget: pass --budget or set \"budget\" in trader/config.json")
+    buf = round(budget * float(c.get("cash_buffer_pct") or 0) / 100.0, 2)
+    available = budget - buf
+    if cash is not None and cash - buf < available - 0.005:
+        available = cash - buf
+    available = max(round(available, 2), 0.0)
+    per = round(lim * 100, 2)                 # one contract = 100 shares' worth of premium
+    limits = []
+    max_loss = _f(c.get("max_loss_per_trade_usd"))
+    if max_loss:
+        limits.append({"name": "max loss", "usd": max_loss, "per": per, "shares": shares_for(max_loss, per),
+                       "how": "%s max loss / %s premium a contract" % (money(max_loss), money(per))})
+    cap_pct = _f(c.get("max_position_pct"))
+    if cap_pct:
+        cap = round(budget * cap_pct / 100.0, 2)
+        limits.append({"name": "position cap", "usd": cap, "per": per, "shares": shares_for(cap, per),
+                       "how": "%s%% of %s = %s / %s" % (_num(cap_pct), money(budget), money(cap), money(per))})
+    max_order = _f(c.get("max_order_usd"))
+    if max_order:
+        limits.append({"name": "max order", "usd": max_order, "per": per, "shares": shares_for(max_order, per),
+                       "how": "%s / %s" % (money(max_order), money(per))})
+    limits.append({"name": "cash", "usd": available, "per": per, "shares": shares_for(available, per),
+                   "how": "cash after the buffer %s / %s" % (money(available), money(per))})
+    qty = max(0, min(l["shares"] for l in limits))
+    bound = [l["name"] for l in limits if l["shares"] == qty][0]
+    for l in limits:
+        l["binds"] = l["name"] == bound
+    refusal = None
+    max_usd, max_pct = _f(c.get("max_option_spread_usd")), _f(c.get("max_option_spread_pct"))
+    if not bid or not ask or ask < bid:
+        refusal = "the plan has no two-sided quote for %s: make a fresh plan" % o["symbol"]
+    else:
+        spread, mid = ask - bid, (ask + bid) / 2.0
+        if max_usd is not None and spread > max_usd + 1e-9:
+            refusal = "%s bid %s / ask %s: the spread $%.2f is over your $%.2f limit. No order." % (
+                o["symbol"], _price(bid), _price(ask), spread, max_usd)
+        elif max_pct is not None and spread / mid * 100 > max_pct + 1e-9:
+            refusal = "%s spread %s is %.1f%% of the %s mid, over your %s%%. No order." % (
+                o["symbol"], _price(spread), spread / mid * 100, _price(mid), _num(max_pct))
+        elif not bid - 1e-9 <= lim <= ask + 1e-9:
+            refusal = "the limit %s is outside the bid %s / ask %s" % (_price(lim), _price(bid), _price(ask))
+    if refusal is None and qty == 0:
+        refusal = ("one %s contract costs %s (%s x 100), more than your %s (%s). A long option can lose all of it, "
+                   "so the whole premium counts as the risk. No order." % (
+                       o["symbol"], money(per), _price(lim), bound, [l["how"] for l in limits if l["binds"]][0]))
+    flat = plan.get("flat_by") or c.get("flat_by") or "15:50"
+    flat = min(flat, c.get("option_flat_by") or "15:50")
+    return {
+        "instrument": "option", "symbol": o["symbol"], "underlying": under, "side": "buy",
+        "direction": plan.get("direction") or ("bear" if o.get("type") == "put" else "bull"),
+        "option": o, "setup": plan.get("setup", ""), "date": plan.get("date"), "entry_time": plan.get("entry_time", ""),
+        "limit": lim, "per_contract": per, "qty": qty, "bound_by": bound, "limits": limits,
+        "cost": round(qty * per, 2), "max_loss": round(qty * per, 2),
+        "loss_at_stop": round(qty * max(0.0, lim - (_f(o.get("stop_premium")) or 0)) * 100, 2),
+        "stop": _f(plan.get("stop")), "target": _f(plan.get("target")), "entry": _f(plan.get("entry")),
+        "budget": budget, "cash_available": available, "max_loss_per_trade_usd": max_loss,
+        "flat_by": flat, "refusal": refusal,
+    }
+
+
+def option_order(s):
+    """The proposed option order: a day limit at the midpoint, buy to open, whole contracts."""
+    if s["refusal"] or s["qty"] <= 0:
+        return None
+    o = s["option"]
+    return {
+        "symbol": s["symbol"], "side": "buy", "qty": str(int(s["qty"])), "type": "limit",
+        "limit_price": "%.2f" % s["limit"], "time_in_force": "day", "position_intent": "buy_to_open",
+        "asset_class": "us_option",
+        "why": "%s %s on %s: %d contract%s of %s at %s (bid/ask mid), %s premium at risk, flat by %s" % (
+            "bearish" if s["direction"] == "bear" else "bullish",
+            "opening-range breakdown" if s["direction"] == "bear" and s["setup"] == "orb"
+            else SETUP_WORDS.get(s["setup"], s["setup"] or "setup"),
+            s["underlying"], s["qty"], "" if s["qty"] == 1 else "s", s["symbol"], _price(s["limit"]),
+            money(s["max_loss"]), s["flat_by"]),
+        "plan": {"instrument": "option", "underlying": s["underlying"], "direction": s["direction"],
+                 "option_type": o.get("type"), "strike": o.get("strike"), "expiration": o.get("expiration"),
+                 "bid": o.get("bid"), "ask": o.get("ask"), "limit": s["limit"], "multiplier": 100,
+                 "break_even": o.get("break_even"), "stop_premium": o.get("stop_premium"),
+                 "target_premium": o.get("target_premium"), "delta": o.get("delta"),
+                 "underlying_entry": s["entry"], "underlying_stop": s["stop"], "underlying_target": s["target"],
+                 "max_loss": s["max_loss"], "setup": s["setup"], "entry_time": s["entry_time"],
+                 "flat_by": s["flat_by"]},
+    }
+
+
+def option_report(s, order):
+    o = s["option"]
+    lines = ["%s %s %g %s, expires %s: %s on %s (stock entry %s, stop %s, target %s)" % (
+        s["symbol"], s["underlying"], o.get("strike") or 0, (o.get("type") or "").title(), o.get("expiration"),
+        "bearish" if s["direction"] == "bear" else "bullish", s["underlying"], _price(s["entry"] or 0),
+        _price(s["stop"] or 0), _price(s["target"] or 0))]
+    lines.append("Quote bid %s / ask %s, limit %s (the midpoint). Break-even %s at expiration." % (
+        _price(o.get("bid") or 0), _price(o.get("ask") or 0), _price(s["limit"]), _price(o.get("break_even") or 0)))
+    lines.append("")
+    lines.append("Limits (whole contracts, %s each = limit x 100; the smallest one wins):" % money(s["per_contract"]))
+    for l in s["limits"]:
+        lines.append("  %-13s %-58s %3d contracts%s" % (l["name"], l["how"], l["shares"], "  <- binds" if l["binds"] else ""))
+    lines.append("")
+    if order is None:
+        lines += ["No order: " + s["refusal"], "Education and tooling, not financial advice."]
+        return "\n".join(lines)
+    lines.append("Size: %d contract%s = %s premium. Max loss: all of it, %s (about %s if the stock hits its stop)."
+                 % (s["qty"], "" if s["qty"] == 1 else "s", money(s["cost"]), money(s["max_loss"]),
+                    money(s["loss_at_stop"])))
+    lines.append("Proposed order (nothing placed): buy to open %s %s, limit %s, day." % (
+        order["qty"], order["symbol"], order["limit_price"]))
+    lines.append("Forced close by %s New York (trader-alerts rings, trader-broker flatten)." % s["flat_by"])
+    lines += ["", "Next: trader-risk checks it, then trader-broker asks you yes or no.",
+              "Education and tooling, not financial advice."]
+    return "\n".join(lines)
 
 
 def bracket_order(s):
@@ -784,6 +928,24 @@ def run_plan(a, cfg):
             limit = _f(a.limit)
             if limit is None or limit <= 0:
                 raise SizeError("--limit wants a price, like --limit 364.00")
+    if a.instrument == "option" or (isinstance(plan, dict) and plan.get("instrument") == "option"):
+        if not (isinstance(plan, dict) and plan.get("instrument") == "option"):
+            raise SizeError("--instrument option needs an option plan: run trader-exit plan --instrument option")
+        cash = None
+        if a.portfolio and os.path.exists(a.portfolio):
+            pf = read_json(a.portfolio, "portfolio")
+            cash = _f(pf.get("cash")) if isinstance(pf, dict) else None
+        s = size_option(plan, cfg, a.budget, limit if a.limit not in (None, "plan") else None, cash, today)
+        order = option_order(s)
+        if order and a.write:
+            write_orders(a.write, [order], cfg, "trader/plan.json (%s option %s)" % (s["underlying"], s["date"]), now)
+        if a.json:
+            print(json.dumps({"sizing": s, "orders": [order] if order else []}, indent=2))
+        else:
+            print(option_report(s, order))
+            if order and a.write:
+                print("Wrote 1 proposed option order to %s" % a.write)
+        return 0 if order else 1
     sym = str((plan or {}).get("symbol") or "").upper()
     notes, price = [], None
     ppath = a.prices or ("trader/prices.json" if os.path.exists("trader/prices.json") else None)
@@ -849,6 +1011,8 @@ def main(argv=None):
     ap.add_argument("--plan", default="trader/plan.json", help="the trade plan (default trader/plan.json)")
     ap.add_argument("--config", default="trader/config.json", help="rules (default trader/config.json)")
     ap.add_argument("--budget", type=float, help="override the budget in the config")
+    ap.add_argument("--instrument", choices=["stock", "option"],
+                    help="option: size a Call or Put plan by premium at risk (default: the plan's)")
     ap.add_argument("--limit", nargs="?", const="plan", metavar="PRICE",
                     help="a limit order instead of market, at the plan's entry or at PRICE")
     ap.add_argument("--prices", help="prices JSON (default trader/prices.json if it exists)")

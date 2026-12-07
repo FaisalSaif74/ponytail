@@ -127,6 +127,22 @@ more than the $50 max loss: no order. At 10:52 the real quote was 366.48, so
 the same plan sizes to 6 shares at 8.16 a share, and reward:risk falls to
 0.44: refused, because the move it was waiting for has mostly happened.
 
+## Options: `--instrument option`
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/size.py" --instrument option --write
+```
+
+For an option plan (from `trader-exit --instrument option`; the flag is
+implied when the plan is one). Nothing holds a stop under a long option, so
+the **whole premium** is the risk: one contract costs limit x 100. Contracts =
+floor of the smallest of `max_loss_per_trade_usd`, `max_order_usd`, the
+position cap and the cash, each over limit x 100. A spread over $0.05 or over
+5 % of the mid, or a limit outside the bid and ask, is a refusal. The order is
+`buy`, `type: limit` at the bid/ask midpoint, `time_in_force: day`,
+`position_intent: buy_to_open`, whole contracts, flat by 3:50 p.m. ET. With
+the default $50 max loss only cheap contracts (premium up to $0.50) fit.
+
 ## Weights mode (kept from v1)
 
 `--weights AAPL=22.04,KO=10.86` or `--targets FILE` (`targets.example.json`
@@ -152,8 +168,8 @@ a separate config (`--config`) for a long-term split.
 ## What it never does
 
 It never places, approves or schedules an order, never raises a limit on its
-own, never shrinks a stop to fit more shares, and never sizes options,
-margin or short positions.
+own, never shrinks a stop to fit more shares, and never sizes margin or
+short positions. Options: long Calls and Puts only, by premium at risk.
 
 ## Safety
 
@@ -163,5 +179,7 @@ margin or short positions.
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
   user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
   (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
+- No margin, short selling or leverage unless the config allows it and the user confirms. Options: long
+  Calls and long Puts only, through `--instrument option` (or `"allow_options": true`), on the Alpaca
+  paper account, with the user's explicit yes. Never written (sold to open) options.
 - Broker keys live in environment variables or the Claude Desktop config, never in the chat.

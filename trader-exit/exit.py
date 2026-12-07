@@ -1,7 +1,17 @@
 #!/usr/bin/env python3
 """Exit Planner for trader-exit: sets the stop and the target BEFORE you
-enter, so you know when to get out. Standard library only. Long side only.
-It never places an order.
+enter, so you know when to get out. Standard library only. It never places an order.
+Stocks are planned long only. A bearish trigger (trader-entry --direction bear) is planned as a
+long Put with --instrument option: the stop goes ABOVE the entry, the target below it.
+
+Options (--instrument option): after the underlying's stop and target are set, options.py picks
+a liquid contract from Alpaca's chain (a Call for a bullish trigger, a Put for a bearish one,
+|delta| 0.35 to 0.45, spread no more than $0.05 and no more than 5 % of the mid), prices the limit at
+the bid/ask midpoint, works out the break-even and maps the stock's stop and target to option
+prices. Option plans are flat by 3:50 p.m. ET at the latest.
+
+    python3 exit.py plan --instrument option --write             # from trader/entry.json, Alpaca chain
+    python3 exit.py plan --instrument option --chain chain.json  # a saved chain, no network
 
     python3 exit.py plan                                    # from trader/entry.json: or-mid stop, 2R target
     python3 exit.py plan --stop or-mid --target 1R --write  # the reel: stop 358.32, target 370.04
@@ -48,13 +58,18 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import options  # noqa: E402  (the option picker, next to this file)
 
 UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/Jakeschincariol/day-trader-skill)"
 BACKOFF = 5.0
 HOSTS = ("query2", "query1")
 INTERVALS = {"1m": 60, "5m": 300}
-DEFAULTS = {"flat_by": "15:55", "min_reward_risk": 1.0}
+DEFAULTS = {"flat_by": "15:55", "min_reward_risk": 1.0, "option_flat_by": "15:50",
+            "max_option_spread_usd": 0.05, "max_option_spread_pct": 5.0, "min_option_open_interest": 0,
+            "option_min_dte": 1, "option_max_dte": 10}
 ATR_BARS = 14
 MIN_RISK_PCT = Decimal("0.05")     # risk under 0.05% of the price is inside the spread's noise
 CENT = Decimal("0.01")
@@ -237,9 +252,11 @@ def parse_stop(text):
         return "or_mid", None
     if t in ("or-low", "or_low", "low"):
         return "or_low", None
+    if t in ("or-high", "or_high", "high"):
+        return "or_high", None
     m = re.match(r"^(price|pct|atr):\s*\$?([0-9][0-9,]*\.?[0-9]*)$", t)
     if not m:
-        raise PlanError("--stop is or-mid, or-low, price:X, pct:X or atr:K (got %r)" % text)
+        raise PlanError("--stop is or-mid, or-low (or-high for a bear), price:X, pct:X or atr:K (got %r)" % text)
     kind, val = m.group(1), D(m.group(2), "--stop")
     if val <= 0:
         raise PlanError("--stop %s needs a number above 0" % kind)
@@ -268,13 +285,17 @@ def r_label(r):
 
 
 def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=None, or_low=None,
-            atr=None, atr_bars=None):
-    """The stop, the target and the risk, in exact cents. Raises PlanError with the reason."""
+            atr=None, atr_bars=None, bear=False):
+    """The stop, the target and the risk, in exact cents. Raises PlanError with the reason.
+    bear: the underlying is expected to fall (a Put): the stop goes above the entry, rounded UP."""
     e = cents(entry)
+    sign = -1 if bear else 1
+    if bear and stop_rule == "or_low":
+        stop_rule = "or_high"          # a bear's far side of the range is its high
     if e <= 0:
         raise PlanError("the entry price must be above $0")
     detail = ""
-    if stop_rule in ("or_mid", "or_low"):
+    if stop_rule in ("or_mid", "or_low", "or_high"):
         if or_high is None or or_low is None:
             raise PlanError("an %s stop needs the opening range (--or-high and --or-low)" % stop_rule.replace("_", "-"))
         oh, ol = cents(or_high), cents(or_low)
@@ -284,48 +305,57 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
             raw = (oh + ol) / 2
             label = "opening-range midpoint"
             detail = "(%s + %s) / 2 = $%s" % (money(oh), money(ol), num(raw))
+        elif stop_rule == "or_high":
+            raw, label = oh, "opening-range high"
         else:
             raw, label = ol, "opening-range low"
     elif stop_rule == "price":
         raw, label = stop_param, "your price"
     elif stop_rule == "pct":
-        raw = e * (1 - stop_param / 100)
-        label = "%s%% under the entry" % num(stop_param)
-        detail = "%s x (1 - %s%%) = $%s" % (money(e), num(stop_param), num(raw))
+        raw = e * (1 - sign * stop_param / 100)
+        label = "%s%% %s the entry" % (num(stop_param), "over" if bear else "under")
+        detail = "%s x (1 %s %s%%) = $%s" % (money(e), "+" if bear else "-", num(stop_param), num(raw))
     elif stop_rule == "atr":
         if atr is None:
             raise PlanError("an atr stop needs the session's bars")
         a = D(round(atr, 6))
-        raw = e - stop_param * a
-        label = "%s x ATR(%d) under the entry" % (num(stop_param), atr_bars)
+        raw = e - sign * stop_param * a
+        label = "%s x ATR(%d) %s the entry" % (num(stop_param), atr_bars, "over" if bear else "under")
         detail = "ATR $%s over the %d bars to the entry%s" % (
             num(a.quantize(Decimal("0.0001"))), atr_bars, " (fewer than 14 so far)" if atr_bars < ATR_BARS else "")
     else:
         raise PlanError("unknown stop rule %r" % stop_rule)
-    stop = floor_cents(raw)
+    stop = D(raw).quantize(CENT, rounding=ROUND_CEILING) if bear else floor_cents(raw)
     if stop != D(raw):
-        detail = (detail + ", rounded down" if detail else "$%s rounded down" % num(raw))
-    if stop >= e:
+        r_word = "rounded up" if bear else "rounded down"
+        detail = (detail + ", " + r_word if detail else "$%s %s" % (num(raw), r_word))
+    if bear and stop <= e:
+        raise PlanError("the stop %s (%s) is at or below the entry %s: a bear's stop goes above the entry"
+                        % (money(stop), label, money(e)))
+    if not bear and stop >= e:
         raise PlanError("the stop %s (%s) is at or above the entry %s: a long's stop goes under the entry"
                         % (money(stop), label, money(e)))
     if stop <= 0:
         raise PlanError("the stop works out to %s: pick a stop above $0" % money(stop))
-    risk = e - stop
+    risk = (stop - e) if bear else (e - stop)
     floor_risk = e * MIN_RISK_PCT / 100
     if risk < floor_risk:
         raise PlanError("the stop is %s under the entry, less than 0.05%% of the price (%s on %s): too tight to "
                         "survive the spread, normal wiggle would stop you out. Widen it."
                         % (money(risk), money(floor_risk.quantize(CENT, rounding=ROUND_HALF_UP)), money(e)))
     if target_rule == "r":
-        target = cents(e + target_param * risk)
+        target = cents(e + sign * target_param * risk)
         t_label = r_label(target_param)
     else:
         target = cents(target_param)
         t_label = None
-    if target <= e:
+    if bear and (target >= e or target <= 0):
+        raise PlanError("the target %s must be below the entry %s (and above $0) for a bear"
+                        % (money(target), money(e)))
+    if not bear and target <= e:
         raise PlanError("the target %s is at or below the entry %s: a long's target goes above it"
                         % (money(target), money(e)))
-    rr = ((target - e) / risk).quantize(CENT, rounding=ROUND_HALF_UP)
+    rr = (abs(target - e) / risk).quantize(CENT, rounding=ROUND_HALF_UP)
     if t_label is None:
         t_label = "your price (%sR)" % ratio(rr)
     return {"entry": e, "stop": stop, "stop_label": label, "stop_detail": detail, "target": target,
@@ -528,8 +558,6 @@ def gather(a):
     """The entry facts, from trader/entry.json or the flags."""
     if a.symbol and a.from_path:
         raise PlanError("use --from or --symbol, not both")
-    if a.side in ("sell", "short"):
-        raise PlanError("v2 plans longs only: no stops above a short entry. Plan a buy instead.")
     if a.symbol:
         if a.entry is None:
             raise PlanError("--symbol needs --entry PRICE")
@@ -537,12 +565,11 @@ def gather(a):
             raise PlanError("give both --or-high and --or-low, or neither")
         info = {"symbol": a.symbol.upper(), "entry": a.entry, "setup": a.setup or ("orb" if a.or_high is not None else "level"),
                 "date": a.date, "entry_time": a.time, "entry_bar": a.entry_bar, "interval": a.interval or "5m",
-                "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes, "source": "flags"}
+                "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes, "source": "flags",
+                "direction": a.direction or ("bear" if a.side in ("sell", "short") else "bull")}
     else:
         path = a.from_path or "trader/entry.json"
         doc = read_json(path, "entry (run /trader-entry first, or give --symbol and --entry)")
-        if str(doc.get("side") or "buy").lower() not in ("buy", "long"):
-            raise PlanError("%s is a %s: v2 plans longs only" % (path, doc.get("side")))
         if doc.get("status") != "triggered" and a.entry is None:
             raise PlanError("%s says %s is %s, not triggered: plan once it triggers, or give --entry PRICE to plan ahead"
                             % (path, doc.get("symbol"), doc.get("status") or "unknown"))
@@ -554,7 +581,9 @@ def gather(a):
                 "interval": a.interval or doc.get("interval") or "5m",
                 "or_high": a.or_high if a.or_high is not None else orr.get("high"),
                 "or_low": a.or_low if a.or_low is not None else orr.get("low"),
-                "or_minutes": orr.get("minutes") or a.or_minutes, "source": path}
+                "or_minutes": orr.get("minutes") or a.or_minutes, "source": path,
+                "direction": a.direction or doc.get("direction")
+                or ("bear" if str(doc.get("side") or "buy").lower() in ("sell", "short") else "bull")}
         if not info["symbol"] or info["entry"] is None:
             raise PlanError("%s has no symbol or price" % path)
     if info["interval"] not in INTERVALS:
@@ -565,6 +594,10 @@ def gather(a):
 def build_plan(a, now_utc):
     info = gather(a)
     cfg = read_config(a.config)
+    bear = info["direction"] == "bear"
+    instrument = getattr(a, "instrument", None) or "stock"
+    if bear and instrument != "option":
+        raise PlanError("a bearish trigger is traded with a Put, never a short sale: add --instrument option")
     stop_text = a.stop
     if not stop_text:
         if info["setup"] != "orb":
@@ -591,13 +624,16 @@ def build_plan(a, now_utc):
                             % (info["interval"], info["symbol"], day, len(bars)))
         atr, atr_n = atr_of(bars)
     c = compute(info["entry"], stop_rule, stop_param, target_rule, target_param, info["or_high"], info["or_low"],
-                atr, atr_n)
+                atr, atr_n, bear)
     flat_by, flat_note = resolve_flat_by(day, a.flat_by, cfg, entry_time)
+    if instrument == "option":
+        flat_by, flat_note = option_flat_by(day, flat_by, flat_note, cfg, entry_time)
     orr = None
     if info["or_high"] is not None and info["or_low"] is not None:
         orr = {"high": float(cents(info["or_high"])), "low": float(cents(info["or_low"])),
                "minutes": int(info["or_minutes"] or 15)}
-    plan = {"created_by": "trader-exit", "symbol": info["symbol"], "side": "buy", "date": day.isoformat(),
+    plan = {"created_by": "trader-exit", "symbol": info["symbol"], "side": "sell" if bear else "buy",
+            "direction": info["direction"], "instrument": instrument, "date": day.isoformat(),
             "setup": info["setup"], "entry": float(c["entry"]),
             "entry_time": ampm(entry_time) if entry_time else None,
             "entry_bar": info["entry_bar"], "interval": info["interval"], "opening_range": orr,
@@ -609,6 +645,9 @@ def build_plan(a, now_utc):
         plan["atr"] = round(atr, 4)
         plan["atr_bars"] = atr_n
     warnings = []
+    if instrument == "option":
+        plan["option"], opt_notes = pick_option(a, cfg, info, c, now_utc, bear)
+        warnings.extend(opt_notes)
     if flat_note:
         warnings.append("Flat-by %s: %s." % (flat_by, flat_note))
     mrr = cfg.get("min_reward_risk")
@@ -624,6 +663,65 @@ def build_plan(a, now_utc):
     return plan, warnings
 
 
+def option_flat_by(day, flat_by, note, cfg, entry_time):
+    """Options are out by 3:50 p.m. ET (option_flat_by), whatever the stock flat-by says; an early close
+    moves it up the same three hours."""
+    cap = parse_hhmm(cfg.get("option_flat_by") or "15:50", "option_flat_by")
+    s = session(day) if day else None
+    if s and s[1] != CLOSE:
+        moved = datetime.datetime.combine(day, cap) - (datetime.datetime.combine(day, CLOSE)
+                                                      - datetime.datetime.combine(day, s[1]))
+        cap = moved.time()
+    t = parse_hhmm(flat_by, "flat_by")
+    if t > cap:
+        t, note = cap, "options are closed by %s ET (forced close)" % hm(cap)
+    if entry_time and entry_time >= t:
+        raise PlanError("the entry at %s is at or after the %s option close: no time left" % (ampm(entry_time), hm(t)))
+    return hm(t), note
+
+
+def pick_option(a, cfg, info, c, now_utc, bear):
+    """The contract for the plan: Alpaca's chain (or --chain FILE), filtered and priced by options.py."""
+    kind = "put" if bear else "call"
+    now_et = to_eastern(now_utc).replace(tzinfo=None)
+    day = now_et.date()
+    min_dte = a.min_dte if a.min_dte is not None else int(cfg.get("option_min_dte", 1))
+    max_dte = a.max_dte if a.max_dte is not None else int(cfg.get("option_max_dte", 10))
+    if a.contract:
+        p = options.parse_occ(a.contract)
+        if not p or p[0] != info["symbol"] or p[2] != kind:
+            raise PlanError("--contract %s is not a %s on %s" % (a.contract, kind, info["symbol"]))
+        min_dte = max_dte = (p[1] - day).days
+    spot = float(c["entry"])
+    try:
+        chain = options.load_chain(a.chain) if a.chain else options.fetch_chain(
+            info["symbol"], kind, day, min_dte, max_dte, spot)
+    except (OSError, ValueError, options.OptionError) as e:
+        raise PlanError("the option chain: %s" % e)
+    cands = options.candidates(chain, info["symbol"], kind, day, min_dte, max_dte)
+    max_usd, max_pct = float(cfg["max_option_spread_usd"]), float(cfg["max_option_spread_pct"])
+    best, rejected = options.pick(cands, max_usd, max_pct, int(cfg.get("min_option_open_interest") or 0),
+                                  contract=a.contract and a.contract.upper())
+    if best is None:
+        if not cands:
+            raise PlanError("no %s %ss expiring in %d to %d days in the chain (%s)"
+                            % (info["symbol"], kind, min_dte, max_dte, chain.get("source", "")))
+        near = sorted(rejected, key=lambda x: abs(abs(x[0]["delta"] or 0) - options.DELTA_AIM))[:3]
+        raise PlanError("no liquid %s %s with |delta| 0.35-0.45: %s" % (
+            info["symbol"], kind, "; ".join("%s %s" % (x["symbol"], why) for x, why in near)
+            or "none in the delta band"))
+    opt = options.option_plan(best, spot, float(c["stop"]), float(c["target"]), now_et)
+    opt["source"] = chain.get("source", "")
+    notes = []
+    if a.contract and not options.DELTA_MIN <= abs(best.get("delta") or 0) <= options.DELTA_MAX:
+        notes.append("--contract %s has delta %s, outside 0.35-0.45." % (best["symbol"], best.get("delta")))
+    if opt["dte"] == 0:
+        notes.append("0DTE: this contract expires today; its price can swing hard into the 3:50 close.")
+    if opt["iv"] is None:
+        notes.append("no implied volatility in the chain: stop and target premiums use delta and gamma only.")
+    return opt, notes
+
+
 def describe(plan):
     day = datetime.date.fromisoformat(plan["date"])
     setup = {"orb": "opening-range breakout", "level": "close above a level"}.get(plan["setup"], plan["setup"])
@@ -635,8 +733,12 @@ def describe(plan):
         when = " at %s" % plan["entry_time"]
         if plan.get("entry_bar") is not None:
             when += " (bar %d)" % plan["entry_bar"]
-    out = ["Exit plan: %s long, %s, %s on %s bars" % (
-        plan["symbol"], day.strftime("%a %Y-%m-%d"), setup, "5-minute" if plan["interval"] == "5m" else "1-minute")]
+    bear = plan.get("direction") == "bear"
+    if bear:
+        setup = {"orb": "opening-range breakdown", "level": "close below a level"}.get(plan["setup"], plan["setup"])
+    out = ["Exit plan: %s %s, %s, %s on %s bars" % (
+        plan["symbol"], "bearish (Put)" if bear else ("bullish (Call)" if plan.get("instrument") == "option" else "long"),
+        day.strftime("%a %Y-%m-%d"), setup, "5-minute" if plan["interval"] == "5m" else "1-minute")]
     out.append("  Entry         %s%s" % (money(plan["entry"]), when))
     out.append("  Stop          %s  %s%s" % (money(plan["stop"]), plan["stop_label"],
                                              (": " + plan["stop_detail"]) if plan.get("stop_detail") else ""))
@@ -644,6 +746,26 @@ def describe(plan):
     out.append("  Risk a share  %s (%s%% of the entry)" % (money(plan["risk_per_share"]), pct))
     out.append("  Reward:risk   %s" % ratio(plan["reward_risk"]))
     out.append("  Flat by       %s ET, win or lose: no overnight hold" % plan["flat_by"])
+    o = plan.get("option")
+    if o:
+        out.append("Option (%s):" % (o.get("source") or "Alpaca"))
+        out.append("  Contract      %s  %s %s %s, expires %s (%d day%s)" % (
+            o["symbol"], o["underlying"], ("%g" % o["strike"]), o["type"].title(), o["expiration"], o["dte"],
+            "" if o["dte"] == 1 else "s"))
+        out.append("  Quote         bid %s / ask %s, spread %s (%.1f%% of the mid)%s" % (
+            money(o["bid"]), money(o["ask"]), money(o["spread"]), o["spread_pct"],
+            (", open interest {:,}".format(o["open_interest"])) if o.get("open_interest") is not None else ""))
+        out.append("  Delta         %+.2f%s" % (o["delta"], (", IV %.0f%%" % (o["iv"] * 100)) if o.get("iv") else ""))
+        out.append("  Limit         %s a share = %s a contract (the bid/ask midpoint)" % (
+            money(o["limit"]), money(o["max_loss_per_contract"])))
+        out.append("  Break-even    %s at expiration (strike %s %s premium)" % (
+            money(o["break_even"]), ("%g" % o["strike"]), "+" if o["type"] == "call" else "-"))
+        out.append("  Stock stop    %s -> option about %s (%s a contract at risk)" % (
+            money(plan["stop"]), money(o["stop_premium"]), money(o["risk_per_contract"])))
+        out.append("  Stock target  %s -> option about %s (%s a contract)" % (
+            money(plan["target"]), money(o["target_premium"]), money(o["reward_per_contract"])))
+        out.append("The stock's stop and target are watched (trader-alerts); no stop order sits on the option. "
+                   "A long option can lose its whole premium.")
     out.append("Set before the entry. If price hits the stop, you are out; never move it further away.")
     out.append(NOTE)
     return out
@@ -706,8 +828,16 @@ def main(argv=None):
     p.add_argument("--time", help="entry time, e.g. 10:15 AM")
     p.add_argument("--entry-bar", type=int)
     p.add_argument("--interval", choices=["5m", "1m"])
-    p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="v2: buy only")
-    p.add_argument("--stop", help="or-mid (orb default), or-low, price:X, pct:X, atr:K")
+    p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"],
+                   help="sell/short = bearish (same as --direction bear; needs --instrument option)")
+    p.add_argument("--direction", choices=["bull", "bear"], help="default: the entry's direction, else bull")
+    p.add_argument("--instrument", choices=["stock", "option"], default="stock",
+                   help="option: a Call (bull) or Put (bear) from Alpaca's chain")
+    p.add_argument("--chain", metavar="FILE", help="a saved Alpaca option snapshots JSON instead of the network")
+    p.add_argument("--contract", help="this OCC contract instead of the delta pick (spread rules still apply)")
+    p.add_argument("--min-dte", type=int, help="days to expiry, at least (config option_min_dte, 1)")
+    p.add_argument("--max-dte", type=int, help="days to expiry, at most (config option_max_dte, 10)")
+    p.add_argument("--stop", help="or-mid (orb default), or-low (or-high for a bear), price:X, pct:X, atr:K")
     p.add_argument("--target", help="2R (default), 1R, 1.5R, price:X")
     p.add_argument("--flat-by", help="HH:MM New York (default: config flat_by, 15:55)")
     p.add_argument("--config", default="trader/config.json")

@@ -97,6 +97,17 @@ not in the data (wrong date, not closed yet, a future day), or when the plan
 does not make sense (a stop above a buy's entry, an entry off the 5-minute
 grid). A live in-progress bar is never used.
 
+## Options
+
+For a plan from `trader-exit --instrument option`, the replays end at the
+3:50 p.m. forced close and the report adds the contract's **probability of
+profit**: a replay that hit the stock's stop or target exits at the plan's
+mapped option price there; one still open at 3:50 is priced with
+Black-Scholes at that simulated price and the time left to expiry. It also
+gives the average P&L a contract, the spread of option values, and the share
+of 3:50 prices beyond the break-even at expiration. A Put plan replays the
+bearish side (stop above, target below).
+
 ## Steps
 
 1. Make sure `trader/plan.json` is today's plan from `/trader-exit`. If there
@@ -165,5 +176,7 @@ into the pool.
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
   user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
   (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
+- No margin, short selling or leverage unless the config allows it and the user confirms. Options: long
+  Calls and long Puts only, through `--instrument option` (or `"allow_options": true`), on the Alpaca
+  paper account, with the user's explicit yes. Never written (sold to open) options.
 - Broker keys live in environment variables or the Claude Desktop config, never in the chat.
