@@ -20,6 +20,9 @@ Use it as a wrapper:  python3 livebars.py SCRIPT [args...]
 (CLAUDE-rule.md tells Claude to always run the trader skills this way.)
 TRADER_DATA=yahoo turns it off for one run.
 
+Limits: requests are spaced 0.6 s apart; a limit warning waits 5 s and retries
+(twice); completed 5-minute bars are cached 20 s on disk (never the token); many
+tickers in one spark 1d request (quotes only) go out as one screener request per 20.
 Token: FINVIZ_AUTH, else ~/.config/finviz/token. With no token, or if Finviz
 fails, the request goes to Yahoo as before and a note goes to stderr.
 Standard library only.
@@ -29,8 +32,11 @@ import datetime as dt
 import io
 import json
 import os
+import re
 import runpy
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from email.utils import format_datetime
@@ -51,6 +57,13 @@ STEP = {"1m": 60, "5m": 300}
 SESSIONS = {"1d": 1, "5d": 5, "1mo": 22, "3mo": 64, "6mo": 127, "1y": 253, "2y": 505,
             "5y": 1260, "10y": 2520, "ytd": 253, "max": 10 ** 6, "60d": 60}
 SPARK_CAP = 300            # symbols per run; a whole-market scan belongs to the Finviz screener
+PAUSE = 0.6                # seconds between Finviz requests
+RETRY_WAIT, RETRIES = 5.0, 2   # after a limit warning: wait, then retry this many times
+CACHE_TTL = 20             # seconds a completed 5-minute bar set is reused; live bars are never cached
+CACHE_DIR = os.path.expanduser("~/.cache/trader-finviz")
+SNAP_MAX = 20              # tickers per batched screener request
+_clock, _sleep = time.monotonic, time.sleep     # tests swap these
+_last = [0.0]
 
 _real_urlopen = urllib.request.urlopen
 _cache = {}
@@ -74,13 +87,44 @@ def token():
 
 
 def _get(path, params, tok, want="csv"):
+    """One Finviz request, paced PAUSE seconds after the last; a limit warning waits and retries."""
     q = dict(params, auth=tok)
     req = urllib.request.Request(ELITE + path + "?" + urllib.parse.urlencode(q),
                                  headers={"User-Agent": UA, "Accept": "text/csv"})
-    with _real_urlopen(req, timeout=60) as r:
-        if want not in r.headers.get("Content-Type", ""):
-            raise RuntimeError("Finviz Elite did not return %s (token expired?)" % want)
-        return r.read().decode("utf-8-sig", "replace")
+    for attempt in range(RETRIES + 1):
+        wait = PAUSE - (_clock() - _last[0])
+        if wait > 0:
+            _sleep(wait)
+        _last[0] = _clock()
+        try:
+            with _real_urlopen(req, timeout=60) as r:
+                body = r.read().decode("utf-8-sig", "replace")
+                if want in r.headers.get("Content-Type", ""):
+                    return body
+                if "too many requests" not in body.lower():
+                    raise RuntimeError("Finviz Elite did not return %s (token expired?)" % want)
+        except urllib.error.HTTPError as e:
+            if e.code != 429:
+                raise RuntimeError("Finviz Elite HTTP %d" % e.code) from None
+        if attempt < RETRIES:
+            note("Finviz limit reached: waiting %gs, then retrying" % RETRY_WAIT)
+            _sleep(RETRY_WAIT)
+    raise RuntimeError("Finviz Elite rate limit: still refused after %d tries" % (RETRIES + 1))
+
+
+def _bars_csv(sym, period, tok):
+    """quote_export text. Completed 5-minute bars come from a 20-second file cache; 1-minute and daily are live."""
+    if period != "i5":
+        return _get("/quote_export.ashx", {"t": sym, "p": period}, tok)
+    path = os.path.join(CACHE_DIR, re.sub(r"[^A-Z0-9.-]", "_", sym) + "-" + period + ".csv")
+    if os.path.exists(path) and time.time() - os.path.getmtime(path) < CACHE_TTL:
+        with open(path) as fh:
+            return fh.read()
+    text = _get("/quote_export.ashx", {"t": sym, "p": period}, tok)
+    os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+    with open(path, "w") as fh:          # market data only: the token is never written here
+        fh.write(text)
+    return text
 
 
 def finviz_rows(sym, period, tok):
@@ -88,7 +132,7 @@ def finviz_rows(sym, period, tok):
     key = (sym, period)
     if key not in _cache:
         rows = []
-        for rec in csv.DictReader(io.StringIO(_get("/quote_export.ashx", {"t": sym, "p": period}, tok))):
+        for rec in csv.DictReader(io.StringIO(_bars_csv(sym, period, tok))):
             stamp = rec["Date"].replace(" AM", "").replace(" PM", "")
             fmt = "%m/%d/%Y %H:%M" if " " in stamp else "%m/%d/%Y"
             when = dt.datetime.strptime(stamp, fmt).replace(tzinfo=NY)
@@ -155,6 +199,33 @@ def chart_result(sym, interval, rng, tok):
             "indicators": {"quote": [quote]}}
 
 
+def snapshot(syms, tok):
+    """{SYM: (price, change %, volume)} for many tickers: one screener request per SNAP_MAX."""
+    got = {}
+    for i in range(0, len(syms), SNAP_MAX):
+        text = _get("/export/screener", {"v": "111", "t": ",".join(syms[i:i + SNAP_MAX])}, tok)
+        for rec in csv.DictReader(io.StringIO(text)):
+            got[rec["Ticker"].upper()] = (float(rec["Price"]), float(rec["Change"].rstrip("%")),
+                                          int(float(rec["Volume"] or 0)))
+    return got
+
+
+def snapshot_results(syms, tok):
+    """Spark 1d/1d for many symbols from batched snapshots: price, previous close, volume; no bars."""
+    got, out = snapshot(syms, tok), []
+    for s in syms:
+        if s not in got:
+            out.append({"symbol": s, "response": []})      # unknown to Finviz: missing, like Yahoo
+            continue
+        price, chg, vol = got[s]
+        prev = price / (1 + chg / 100)
+        meta = {"symbol": s, "currency": "USD", "regularMarketPrice": price, "previousClose": prev,
+                "chartPreviousClose": prev, "regularMarketVolume": vol, "source": "finviz-elite-snapshot"}
+        out.append({"symbol": s, "response": [{"meta": meta, "timestamp": [],
+                                               "indicators": {"quote": [{}]}}]})
+    return out
+
+
 def news_rss(sym, tok):
     """Finviz Elite headlines for one ticker, as the RSS the news skill reads."""
     items = []
@@ -191,6 +262,11 @@ def answer(url):
             sym = urllib.parse.unquote(u.path.rsplit("/", 1)[-1]).upper()
             res = chart_result(sym, q.get("interval", "1d"), q.get("range", "1d"), tok)
             body, ctype = json.dumps({"chart": {"result": [res], "error": None}}), "application/json"
+        elif u.path.startswith("/v7/finance/spark") and q.get("symbols") and "," in q["symbols"] \
+                and q.get("range") == "1d" and q.get("interval") == "1d":
+            syms = [s.upper() for s in q["symbols"].split(",") if s]
+            body = json.dumps({"spark": {"result": snapshot_results(syms, tok), "error": None}})
+            ctype = "application/json"
         elif u.path.startswith("/v7/finance/spark") and q.get("symbols"):
             syms = [s.upper() for s in q["symbols"].split(",") if s]
             _spark_count[0] += len(syms)

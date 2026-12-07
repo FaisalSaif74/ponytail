@@ -14,6 +14,7 @@ description: >-
   trader-timemachine (livebars.py) so they read Finviz Elite data instead of
   delayed Yahoo data.
 argument-hint: "[filter codes | --url URL] [--order -volume] [--pages N]"
+model: haiku
 ---
 
 # Finviz Screener
@@ -59,6 +60,15 @@ A `[finviz-data] market data from Finviz Elite` line on stderr confirms the
 source (the skills' own output still says "Yahoo": that label is hard-coded).
 With no token, or if Finviz fails, it falls back to Yahoo and says so.
 `TRADER_DATA=yahoo` forces Yahoo for one run.
+
+Limits: livebars spaces Finviz requests 0.6 s apart. When Finviz warns about
+its request limit it waits 5 s and retries (twice) before it gives up and falls
+back to Yahoo. Completed 5-minute bars are cached for 20 s in
+~/.cache/trader-finviz (market data only, never the token). Live 1-minute bars
+and quotes are never cached, so order prices are always fresh. Several tickers
+asked for as one spark 1d request (price, previous close, volume) go out as one
+Finviz screener request per 20 tickers. Daily closes and intraday bars are
+still one request per ticker, because Finviz does not batch history.
 
 Notes:
 - Elite: the token is read from the FINVIZ_AUTH environment variable, else

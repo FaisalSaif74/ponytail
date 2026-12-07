@@ -1,0 +1,162 @@
+[
+ {
+  "id": "2026-12-07T15:10:00Z::META::15",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "META",
+  "side": "buy",
+  "qty": "2",
+  "price": "640",
+  "transaction_time": "2026-12-07T15:10:00Z"
+ },
+ {
+  "id": "2026-12-07T15:05:00Z::TSLA::14",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "TSLA",
+  "side": "sell_short",
+  "qty": "5",
+  "price": "380",
+  "transaction_time": "2026-12-07T15:05:00Z"
+ },
+ {
+  "id": "2026-12-07T15:00:00Z::AAPL::13",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "AAPL",
+  "side": "buy",
+  "qty": "10",
+  "price": "340",
+  "transaction_time": "2026-12-07T15:00:00Z"
+ },
+ {
+  "id": "2026-12-07T12:40:21Z::RBLX::12",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "RBLX",
+  "side": "sell",
+  "qty": "48",
+  "price": "63.05",
+  "transaction_time": "2026-12-07T12:40:21Z"
+ },
+ {
+  "id": "2026-12-07T12:19:01Z::RBLX::11",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "RBLX",
+  "side": "buy",
+  "qty": "48",
+  "price": "64.38",
+  "transaction_time": "2026-12-07T12:19:01Z"
+ },
+ {
+  "id": "2026-12-07T10:36:10.5Z::NVDA::10",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "NVDA",
+  "side": "sell",
+  "qty": "1",
+  "price": "132.97",
+  "transaction_time": "2026-12-07T10:36:10.5Z"
+ },
+ {
+  "id": "2026-12-07T10:08:02.41563716Z::NVDA::9",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "NVDA",
+  "side": "buy",
+  "qty": "1",
+  "price": "133.71",
+  "transaction_time": "2026-12-07T10:08:02.41563716Z"
+ },
+ {
+  "id": "2026-12-03T16:00:00Z::COIN::8",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "COIN",
+  "side": "buy",
+  "qty": "2",
+  "price": "93",
+  "transaction_time": "2026-12-03T16:00:00Z"
+ },
+ {
+  "id": "2026-12-03T15:30:00Z::COIN::7",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "COIN",
+  "side": "sell",
+  "qty": "5",
+  "price": "95",
+  "transaction_time": "2026-12-03T15:30:00Z"
+ },
+ {
+  "id": "2026-12-03T15:00:00Z::COIN::6",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "COIN",
+  "side": "buy",
+  "qty": "3",
+  "price": "90",
+  "transaction_time": "2026-12-03T15:00:00Z"
+ },
+ {
+  "id": "2026-12-02T16:00:00Z::AMD::5",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "AMD",
+  "side": "buy",
+  "qty": "4",
+  "price": "390",
+  "transaction_time": "2026-12-02T16:00:00Z"
+ },
+ {
+  "id": "2026-12-02T15:00:00Z::AMD::4",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "AMD",
+  "side": "sell_short",
+  "qty": "4",
+  "price": "400",
+  "transaction_time": "2026-12-02T15:00:00Z"
+ },
+ {
+  "id": "2026-12-01T17:00:00Z::GOOGL::3",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "GOOGL",
+  "side": "sell",
+  "qty": "15",
+  "price": "115",
+  "transaction_time": "2026-12-01T17:00:00Z"
+ },
+ {
+  "id": "2026-12-01T16:00:00Z::GOOGL::2",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "GOOGL",
+  "side": "sell",
+  "qty": "5",
+  "price": "120",
+  "transaction_time": "2026-12-01T16:00:00Z"
+ },
+ {
+  "id": "2026-12-01T15:10:00Z::GOOGL::1",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "GOOGL",
+  "side": "buy",
+  "qty": "10",
+  "price": "110",
+  "transaction_time": "2026-12-01T15:10:00Z"
+ },
+ {
+  "id": "2026-12-01T15:00:00Z::GOOGL::0",
+  "activity_type": "FILL",
+  "type": "fill",
+  "symbol": "GOOGL",
+  "side": "buy",
+  "qty": "10",
+  "price": "100",
+  "transaction_time": "2026-12-01T15:00:00Z"
+ }
+]
