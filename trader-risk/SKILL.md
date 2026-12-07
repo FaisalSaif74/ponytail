@@ -72,8 +72,11 @@ batch that is fine order by order but breaks a limit together is caught.
 | stop | (entries) no stop while `require_stop` is true (a bracket `stop_loss_stop_price`, or the order's plan stop); a stop on the wrong side of the entry |
 | loss | (entries) qty x (entry minus stop) over `max_loss_per_trade_usd` |
 | reward:risk | (entries) (target minus entry) / (entry minus stop) under `min_reward_risk` |
-| daily loss | (entries) the max losses at the stops of today's entries, plus this one, over `max_daily_loss_usd` |
-| trades | (entries) `max_trades_per_day` entries already placed today |
+| daily loss | (entries) today's realized loss (`trader/journal.csv`) plus the max loss at the stop of every entry still open, plus this one, over `max_daily_loss_usd` |
+| trades | (entries) `max_trades_per_day` (4) entries already placed today |
+| pause | (entries) `pause_after_losses` (2) losing trades in a row today: no new entry for `pause_minutes` (30) after the last one |
+| cooldown | (entries) the stock closed at a loss less than `reentry_cooldown_minutes` (30) ago |
+| lessons | (entries) the entry matches a `block` rule in `trader/lessons.md` (a `warn` rule only warns) |
 | window | (entries) before `no_entries_before` or after `no_entries_after`, or the market is closed |
 | pdt | (entries, only with `pdt_guard` true) 3 day trades already in the last 5 business days |
 | duplicate | (entries) the same symbol and side twice in one batch, or already placed today |
@@ -86,8 +89,19 @@ How the numbers work:
   `trader/prices.json` (under 15 minutes old). A plan written at 10:15 cannot
   understate the risk at 10:55 after the price ran up. An older price is not
   used, and it says so.
-- **Daily loss** counts the full max loss of every entry placed today, win or
-  lose, as trader-broker logged it. Three full-size trades use up a $150 day.
+- **Daily loss** (`max_daily_loss_usd`): with no journal it counts the full max
+  loss of every entry placed today, win or lose, as trader-broker logged it.
+  With `trader/journal.csv` it counts what closed trades really lost plus the
+  max loss at the stop of entries still open, so a winner frees room for the
+  next trade. Four trades are allowed a day (`max_trades_per_day`, 09:35 to
+  15:15 New York), but the daily loss limit still stops them first.
+- **Brakes** come from today's rows in `trader/journal.csv`: two losses in a
+  row pause new entries for 30 minutes after the second; a stock that closed at
+  a loss cannot be entered again for 30 minutes; a stock whose entries all
+  closed may be entered again once its cooldown is over. Exits are never blocked.
+- **Lessons**: read `trader/lessons.md` (rules from `/review-losses`) before
+  you approve. Pass `--spy-trend up|down|flat` so trend rules can match, and
+  `--journal` / `--lessons` if the files are not in `trader/`.
 - **The window** is New York time, worked out in the tool (daylight saving
   included), never from the computer's clock zone. Weekends and NYSE holidays
   are closed. On a 1:00 p.m. early close the window ends 3 hours earlier too.

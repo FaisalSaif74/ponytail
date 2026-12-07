@@ -32,7 +32,7 @@ python3 "${CLAUDE_SKILL_DIR}/entry.py" check TSLA                  # 15-minute o
 python3 "${CLAUDE_SKILL_DIR}/entry.py" check TSLA --write          # also save trader/entry.json
 python3 "${CLAUDE_SKILL_DIR}/entry.py" check TSLA --setup level --level 371.20
 python3 "${CLAUDE_SKILL_DIR}/entry.py" check TSLA --interval 1m --min-volume-x 1.5
-python3 "${CLAUDE_SKILL_DIR}/entry.py" watch TSLA --until 15:30    # one line per closed bar, stops on the trigger
+python3 "${CLAUDE_SKILL_DIR}/entry.py" watch TSLA --until 15:15    # one line per closed bar, stops on the trigger
 python3 "${CLAUDE_SKILL_DIR}/entry.py" watchlist                   # every hit in trader/watchlist.json
 ```
 
@@ -47,7 +47,7 @@ day bar by bar without waiting.
 | file | what |
 | --- | --- |
 | `trader/watchlist.json` | the scanner's hits (`hits[].symbol`), for `watchlist` |
-| `trader/config.json` | `no_entries_before` (09:45) and `no_entries_after` (15:30), New York time. Optional |
+| `trader/config.json` | `no_entries_before` (09:35), `no_entries_after` (15:15), `pause_after_losses` (2), `pause_minutes` (30), `reentry_cooldown_minutes` (30), New York time. Optional |
 | Yahoo chart API | today's bars, `range=1d&interval=5m` (or `1m`): free, unofficial, can lag |
 | `trader/entry.json` | with `check --write`, or when `watch` triggers: symbol, setup, status, time, bar, price, level, opening range |
 
@@ -68,11 +68,21 @@ day bar by bar without waiting.
 - **Volume, if you want it.** `--min-volume-x 1.5` also needs the trigger
   bar's volume at 1.5 times the range bars' average. The 9:30 bar holds the
   opening auction, so 1.0 is already strict.
-- **Time limits.** No entries before 9:45 or after 15:30 (config). On a 1:00
+- **Time limits.** No entries before 9:35 or after 15:15 (config). On a 1:00
   p.m. early close the cutoff moves up with the close, to 12:30.
 - **What it says.** Waiting (and how far the last close is from the level),
   triggered, expired, or no data. Before 9:30: not open yet. Before 9:45: the
   range is still forming. Weekends and NYSE holidays: the market is closed.
+
+- **Brakes and lessons.** After a trigger, `entry.py` reads `trader/journal.csv`
+  and `trader/lessons.md` (`--journal`, `--lessons`, `--spy-trend up|down|flat`):
+  two losses in a row (pause 30 min), a stock closed at a loss under 30 minutes
+  ago, or a matching `block` lesson print a `BLOCKED by your own rules` line and
+  `check` exits 2; a `warn` lesson prints a Warning. Read `lessons.md` before
+  you call a setup good. trader-risk enforces the same rules again.
+- **More than one trade a day.** Up to 4 trades (`max_trades_per_day`), 09:35
+  to 15:15. After a trade closes, look for the next fresh trigger; never chase
+  an old breakout.
 
 ## Steps
 
@@ -80,7 +90,7 @@ day bar by bar without waiting.
    `/trader-scanner`. Check `/trader-news` for it first.
 2. Run `entry.py check SYMBOL`. Tell the user the status in one line:
    waiting and how far, triggered at what time and price, or expired.
-3. To wait for it, Claude can run `entry.py watch SYMBOL --until 15:30` in
+3. To wait for it, Claude can run `entry.py watch SYMBOL --until 15:15` in
    the background, or `entry.py check SYMBOL --write` on a `/loop` every 5
    minutes. `watch` wakes just after each bar closes, prints one line per
    bar, and exits 0 on the trigger (it writes `trader/entry.json`) or 1 when

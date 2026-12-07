@@ -16,7 +16,9 @@ work around the one moment that matters, your yes:
   decline   records a no.
   result    records what happened after the Allow once / Deny card:
             placed (with the broker's order id), denied, or failed.
-  fill      records a fill in trader/portfolio.json (cash and shares).
+  fill      records a fill in trader/portfolio.json (cash and shares). A SELL
+            fill also closes the open buy fills of that stock first-in
+            first-out and appends each closed trade to trader/journal.csv.
   flatten   builds a sell ticket that closes a symbol's open position by
             flat_by. It still goes through trader-risk and your yes.
   log       prints today's decisions.
@@ -34,6 +36,7 @@ New York dates; --now "2026-10-19 10:15" pins the clock.
 """
 
 import argparse
+import csv
 import datetime
 import hashlib
 import json
@@ -445,8 +448,80 @@ def log_fill(state_path, now, today, symbol, side, qty, price):
     state.setdefault("orders", []).append({
         "at": ny_iso(now), "date": today, "status": "filled", "symbol": symbol.upper(), "side": side,
         "qty": _str_num(float(qty)), "price": float(price),
+        **({"left": float(qty)} if side == "buy" else {}),
         "plain": "%s %s %s at %s" % (side.upper(), _str_num(float(qty)), symbol.upper(), _p(price))})
     write_json(state_path, state)
+
+
+# ---------------------------------------------------------------- the journal
+
+JOURNAL_COLS = ["date", "ticker", "entry_time", "exit_time", "setup", "spy_trend", "entry_price", "exit_price",
+                "pnl", "r_multiple", "exit_reason", "shares", "stop_price"]
+
+
+def _hhmm(iso):
+    return str(iso)[11:16] if iso else ""
+
+
+def journal_close(state_path, journal_path, plan_path, now, symbol, qty, price, spy_trend=None, setup=None,
+                  reason=None):
+    """A sell fill closes the stock's open buy fills first-in first-out; every closed chunk is one row in
+    trader/journal.csv (a loss, a win, a flat-by-the-close exit alike). Returns the rows written."""
+    sym, left_to_sell, price = symbol.upper(), float(qty), float(price)
+    state = load_state(state_path)
+    buys = [r for r in state.get("orders", []) if r.get("status") == "filled" and r.get("side") == "buy"
+            and r.get("symbol") == sym and float(r.get("left", r.get("qty") or 0)) > 1e-9]
+    placed = [r for r in state.get("orders", []) if r.get("status") == "placed" and r.get("side") == "buy"
+              and r.get("symbol") == sym and r.get("stop") is not None]
+    plan = read_json(plan_path, "plan", required=False) or {}
+    if str(plan.get("symbol", "")).upper() != sym:
+        plan = {}
+    exit_iso = ny_iso(now)
+    rows = []
+    for b in sorted(buys, key=lambda r: r.get("at", "")):
+        if left_to_sell <= 1e-9:
+            break
+        have = float(b.get("left", b.get("qty") or 0))
+        take = min(have, left_to_sell)
+        left_to_sell -= take
+        b["left"] = round(have - take, 6)
+        entry = float(b["price"])
+        stop = _f(placed[-1].get("stop")) if placed else None
+        stop = stop or _f(plan.get("stop"))
+        target = _f(plan.get("target"))
+        pnl = round((price - entry) * take, 2)
+        r_mult = round((price - entry) / (entry - stop), 2) if stop and entry > stop else ""
+        why = reason or ("stop" if stop and price <= stop + 0.005 else
+                         "target" if target and price >= target - 0.005 else "manual")
+        rows.append({"date": to_eastern(now).date().isoformat(), "ticker": sym, "entry_time": _hhmm(b.get("at")),
+                     "exit_time": _hhmm(exit_iso), "setup": setup or plan.get("setup") or "unknown",
+                     "spy_trend": spy_trend or "unknown", "entry_price": "%.2f" % entry, "exit_price": "%.2f" % price,
+                     "pnl": "%.2f" % pnl, "r_multiple": r_mult, "exit_reason": why, "shares": _str_num(take),
+                     "stop_price": ("%.2f" % stop) if stop else ""})
+    if rows:
+        d = os.path.dirname(journal_path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        new = not os.path.exists(journal_path) or os.path.getsize(journal_path) == 0
+        with open(journal_path, "a", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=JOURNAL_COLS)
+            if new:
+                w.writeheader()
+            w.writerows(rows)
+        write_json(state_path, state)
+    return rows
+
+
+def _journal(a, now, symbol, side, qty, price):
+    if side != "sell":
+        return
+    rows = journal_close(a.state, a.journal, a.plan, now, symbol, qty, price, a.spy_trend, a.setup, a.exit_reason)
+    for r in rows:
+        print("Journal: %s %s %s sh %s -> %s, P&L %s%s (%s)  [%s]" % (
+            r["date"], r["ticker"], r["shares"], r["entry_price"], r["exit_price"], r["pnl"],
+            (", %sR" % r["r_multiple"]) if r["r_multiple"] != "" else "", r["exit_reason"], a.journal))
+    if not rows:
+        print("Journal: no open buy fill of %s in %s to close, so no row was written." % (symbol.upper(), a.state))
 
 
 # ---------------------------------------------------------------- commands
@@ -561,6 +636,7 @@ def cmd_result(a):
         apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today)
         log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price)
         print("Added the fill to %s." % a.portfolio)
+        _journal(a, now, rec["symbol"], rec["side"], a.filled_qty, a.filled_price)
     elif a.status == "placed":
         print("When it fills, record it: ticket.py fill --symbol %s --side %s --qty Q --price P"
               % (rec["symbol"], rec["side"]))
@@ -577,6 +653,7 @@ def cmd_fill(a):
         raise TicketError("--date wants a date like 2026-10-19")
     pf = apply_fill(a.portfolio, cfg, a.symbol, a.side, a.qty, a.price, date)
     log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price)
+    _journal(a, now, a.symbol, a.side, a.qty, a.price)
     print("Recorded %s %s %s at %s on %s in %s. Cash now %s." % (a.side, a.qty, a.symbol.upper(),
                                                                 _money(a.price), date, a.portfolio,
                                                                 _money(pf["cash"])))
@@ -654,6 +731,14 @@ def main(argv=None):
         p.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
         p.add_argument("--today", help="YYYY-MM-DD (default: today in New York)")
 
+    def journal_args(p):
+        p.add_argument("--journal", default="trader/journal.csv", help="closed trades are appended here")
+        p.add_argument("--plan", default="trader/plan.json", help="stop, target and setup of the trade")
+        p.add_argument("--spy-trend", choices=["up", "down", "flat"], help="SPY's trend today, for the journal")
+        p.add_argument("--setup", help="setup tag for the journal (default: the plan's, else unknown)")
+        p.add_argument("--exit-reason", choices=["stop", "target", "flat", "manual"],
+                       help="why it closed (default: worked out from the stop and target)")
+
     def common(p):
         p.add_argument("--orders", default="trader/orders.json")
         p.add_argument("--config", default="trader/config.json")
@@ -682,6 +767,7 @@ def main(argv=None):
     p.add_argument("--filled-qty")
     p.add_argument("--filled-price")
     p.add_argument("--portfolio", default="trader/portfolio.json")
+    journal_args(p)
     p = sub.add_parser("fill", help="record a fill in trader/portfolio.json")
     p.add_argument("--symbol", required=True)
     p.add_argument("--side", required=True, choices=["buy", "sell"])
@@ -692,6 +778,7 @@ def main(argv=None):
     p.add_argument("--portfolio", default="trader/portfolio.json")
     p.add_argument("--config", default="trader/config.json")
     p.add_argument("--state", default="trader/state/broker.json")
+    journal_args(p)
     p = sub.add_parser("flatten", help="a sell ticket that closes a symbol's position by flat_by")
     p.add_argument("--symbol", required=True)
     p.add_argument("--qty", help="shares you hold, from get_open_position (default: trader/portfolio.json)")

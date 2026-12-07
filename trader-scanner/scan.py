@@ -69,6 +69,7 @@ Exit code 0 when the scan found something, 1 when it did not or could not run.
 """
 
 import argparse
+import csv
 import datetime
 import gzip
 import json
@@ -811,6 +812,65 @@ def symbols_from_file(path):
     return out
 
 
+# --- journal brakes (identical in trader-risk, trader-entry and trader-scanner; a test keeps them equal) ---
+def read_journal(path):
+    """trader/journal.csv -> [{"ticker", "exit": naive New York datetime, "pnl"}], oldest exit first."""
+    rows = []
+    try:
+        with open(path, newline="", encoding="utf-8") as fh:
+            for r in csv.DictReader(fh):
+                try:
+                    when = "%s %s" % (r["date"].strip(), (r.get("exit_time") or "00:00").strip()[:5])
+                    rows.append({"ticker": r["ticker"].strip().upper(), "pnl": float(r["pnl"]),
+                                 "exit": datetime.datetime.strptime(when, "%Y-%m-%d %H:%M")})
+                except (KeyError, ValueError, AttributeError):
+                    continue
+    except OSError:
+        return []
+    return sorted(rows, key=lambda r: r["exit"])
+
+
+def brakes(rows, now_et, losses=2, pause_min=30, reentry_min=30):
+    """Safety brakes from today's closed trades -> (pause_until, {ticker: cooldown_until}, net P&L today).
+    pause_until: after `losses` losing trades in a row, no new entries for pause_min minutes after the last
+    one. cooldown: no re-entry in a stock for reentry_min minutes after it closed at a loss."""
+    today = [r for r in rows if r["exit"].date() == now_et.date()]
+    run = 0
+    for r in reversed(today):
+        if r["pnl"] >= 0:
+            break
+        run += 1
+    pause = None
+    if losses and run >= losses and today[-1]["exit"] + datetime.timedelta(minutes=pause_min) > now_et:
+        pause = today[-1]["exit"] + datetime.timedelta(minutes=pause_min)
+    cool = {}
+    for r in today:
+        until = r["exit"] + datetime.timedelta(minutes=reentry_min)
+        if r["pnl"] < 0 and until > now_et:
+            cool[r["ticker"]] = max(until, cool.get(r["ticker"], until))
+    return pause, cool, round(sum(r["pnl"] for r in today), 2)
+# --- end journal brakes ---
+
+
+def fresh_hits(hits, cutoff, fresh_min, cooldown):
+    """Keep the setups worth a trade now: the breakout bar closed within fresh_min minutes of the cutoff
+    (0 = no age limit) and the stock is not in its re-entry cooldown. Newest first.
+    -> (kept, [(symbol, why dropped)])"""
+    kept, dropped = [], []
+    for h in hits:
+        closes = datetime.datetime.combine(cutoff.date(), datetime.datetime.strptime(h["bar_start"], "%H:%M").time()) \
+            + datetime.timedelta(minutes=BAR_MIN)
+        age = (cutoff - closes).total_seconds() / 60.0
+        h["age_min"] = int(round(age))
+        if h["symbol"] in cooldown:
+            dropped.append((h["symbol"], "closed at a loss; cooldown until %s" % cooldown[h["symbol"]].strftime("%H:%M")))
+        elif fresh_min and age > fresh_min:
+            dropped.append((h["symbol"], "broke out %d min ago (stale; fresh means %d)" % (age, fresh_min)))
+        else:
+            kept.append(h)
+    return sorted(kept, key=lambda h: h["age_min"]), dropped
+
+
 def read_config(path):
     if not path or not os.path.exists(path):
         return {}
@@ -944,7 +1004,7 @@ def cmd_orb(a):
     now = parse_now(a.now)
     at = parse_hhmm(a.at) if a.at else None
     cfg = read_config(a.config)
-    until = parse_hhmm(a.until or cfg.get("no_entries_after") or "15:30", "--until")
+    until = parse_hhmm(a.until or cfg.get("no_entries_after") or "15:15", "--until")
     data = failed = None
     explicit_day = None
     offline_syms = None
@@ -981,13 +1041,21 @@ def cmd_orb(a):
                                      a.max_confirm)
     failed = dict(failed or {})
     failed.update(failed2)
+    fresh_min = a.fresh if a.fresh is not None else int(cfg.get("fresh_minutes", 20))
+    pause, cooldown, _ = brakes(read_journal(a.journal), cutoff, int(cfg.get("pause_after_losses", 2)),
+                                int(cfg.get("pause_minutes", 30)), int(cfg.get("reentry_cooldown_minutes", 30)))
+    stale = []
+    if cooldown or fresh_min:
+        hits, stale = fresh_hits(hits, cutoff, fresh_min, cooldown)
     nfailed = len([s for s in symbols if s in failed])
     as_of = "%s %s ET" % (day.isoformat(), cutoff.strftime("%H:%M"))
     doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "orb",
            "as_of": as_of, "universe": len(symbols), "scanned": counts["scanned"], "failed": nfailed,
            "unconfirmed": counts["unconfirmed"], "source": "yahoo", "or_minutes": a.or_minutes,
            "interval": "%dm" % BAR_MIN,
-           "filters": {"min_price": a.min_price, "min_volume": a.min_volume}, "note": NOTE, "hits": hits}
+           "filters": {"min_price": a.min_price, "min_volume": a.min_volume, "fresh_minutes": fresh_min},
+           "paused_until": pause.strftime("%H:%M") if pause else None,
+           "skipped": [{"symbol": x, "why": w} for x, w in stale], "note": NOTE, "hits": hits}
     if a.offline:
         doc["offline"] = os.path.basename(a.offline.rstrip("/"))
     if not a.no_write:
@@ -1006,6 +1074,11 @@ def cmd_orb(a):
     if counts["unconfirmed"]:
         print("PARTIAL: %s more candidates were not checked (only the %s most traded are; --max-confirm 0 "
               "checks all)." % ("{:,}".format(counts["unconfirmed"]), "{:,}".format(a.max_confirm)))
+    if pause:
+        print("PAUSE: %d losses in a row today; no new entries until %s New York."
+              % (int(cfg.get("pause_after_losses", 2)), pause.strftime("%H:%M")))
+    for sym_, why in stale:
+        print("  skipped %s: %s" % (sym_, why))
     if hits:
         print("%d of %s charts closed above their opening-range high by %s:"
               % (len(hits), ("the %s checked" % "{:,}".format(counts["confirmed"])) if counts["unconfirmed"]
@@ -1063,8 +1136,11 @@ def main(argv=None):
     p.add_argument("--max-confirm", type=int, default=MAX_CONFIRM,
                    help="v8 charts to fetch in stage 2, most traded first (%d; 0 = all)" % MAX_CONFIRM)
     p.add_argument("--at", help="cut the clock at this New York time, HH:MM")
-    p.add_argument("--until", help="no new entries after HH:MM (default: config no_entries_after, 15:30)")
+    p.add_argument("--until", help="no new entries after HH:MM (default: config no_entries_after, 15:15)")
     p.add_argument("--config", default="trader/config.json")
+    p.add_argument("--fresh", type=int, metavar="MIN", help="drop breakouts older than MIN minutes "
+                   "(config fresh_minutes, 20; 0 = keep all)")
+    p.add_argument("--journal", default="trader/journal.csv", help="closed trades: stocks in their cooldown are skipped")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()

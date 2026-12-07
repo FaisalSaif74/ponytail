@@ -13,12 +13,16 @@ import argparse
 import csv
 import html
 import io
+import json
 import os
 import re
 import sys
 import time
 import urllib.parse
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import livebars   # the one door to Finviz: pacing and 429 retry live there
 
 BASE = "https://finviz.com/screener"
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
@@ -28,9 +32,7 @@ TAG_RE = re.compile(r"<[^>]+>")
 
 
 def fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read().decode("utf-8", "replace")
+    return livebars._send(urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html"}), "html")
 
 
 def parse(page):
@@ -78,19 +80,21 @@ def elite_token():
 def elite_screen(query, token):
     q = dict(query)
     q.setdefault("type", "stocks")
-    q["auth"] = token
-    url = ELITE + "?" + urllib.parse.urlencode(q, safe=",-")
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/csv"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        ctype = r.headers.get("Content-Type", "")
-        body = r.read().decode("utf-8-sig", "replace")
-    if "csv" not in ctype:
-        raise RuntimeError("Finviz Elite did not return CSV (token expired or wrong?)")
+    body = livebars._get("/export/screener", q, token)
     rows = []
     for rec in csv.DictReader(io.StringIO(body)):
         rec.pop("No.", None)
         rows.append({k.lower().replace(" ", "").replace("/", "").replace(".", ""): v for k, v in rec.items()})
     return rows
+
+
+def tickers(a):
+    """--tickers and --watchlist as one upper-case list, in order, no repeats."""
+    syms = [t.strip().upper() for t in (a.tickers or "").split(",") if t.strip()]
+    if a.watchlist:
+        with open(a.watchlist, encoding="utf-8") as fh:
+            syms += [str(h["symbol"]).upper() for h in json.load(fh).get("hits", []) if h.get("symbol")]
+    return list(dict.fromkeys(syms))
 
 
 def main():
@@ -100,6 +104,8 @@ def main():
     s.add_argument("filters", nargs="?", default="", help="Finviz filter codes, comma separated")
     s.add_argument("--url", help="a full finviz.com screener URL instead of filters")
     s.add_argument("--preset", choices=sorted(PRESETS), help="a saved screen, e.g. gap-and-go")
+    s.add_argument("--tickers", help="only these tickers, e.g. MU,LLY,NVDA: one screener request (t=)")
+    s.add_argument("--watchlist", help="only the tickers in this watchlist.json (its hits): one request")
     s.add_argument("--signal", help="Finviz signal code, e.g. ta_topgainers, ta_unusualvolume (goes in s=)")
     s.add_argument("--order", default="-volume", help="sort column code, - for descending")
     s.add_argument("--view", default="111", help="screener view (111 = overview)")
@@ -118,6 +124,9 @@ def main():
             q["f"] = a.filters
         if a.signal:
             q["s"] = a.signal
+        syms = tickers(a)
+        if syms:
+            q["t"] = ",".join(syms)
         if a.preset:
             q.update(PRESETS[a.preset])
     token = None if a.public else elite_token()

@@ -49,7 +49,7 @@ reason is one plain line).
 | --- | --- |
 | `trader/universe.txt` | written by `universe`: one `SYMBOL\|Name` a line, read by `daily` and `orb` |
 | `trader/watchlist.json` | written by `daily` and `orb`: `mode`, `as_of`, `universe`, `scanned`, `failed`, `hits[]`. trader-news and trader-entry read `hits[].symbol` |
-| `trader/config.json` | read by `orb`: `no_entries_after` (default 15:30) |
+| `trader/config.json` | read by `orb`: `no_entries_after` (default 15:15), `fresh_minutes` (20), pause and cooldown keys |
 
 ## The universe
 
@@ -123,6 +123,13 @@ charts broke out). The whole universe at 10:03 AM took about 4 minutes (298
 spark requests, then 200 v8 charts): 2,448 usable charts, 1,782 candidates,
 the 200 most traded checked, 119 of those broke out. For a fast answer, scan
 the daily watchlist or a list of names you trade (`--watchlist`, `--symbols`).
+
+`orb` keeps only fresh setups so a day can hold several trades (up to 4, 09:35
+to 15:15): a breakout bar older than `--fresh MIN` minutes (config
+`fresh_minutes`, 20; 0 keeps all) is dropped, newest first, and a stock that
+closed at a loss under 30 minutes ago (`trader/journal.csv`, `--journal`) is
+skipped. After two losses in a row it prints a PAUSE line and
+`paused_until` goes in the watchlist. The skipped ones are listed with the reason.
 
 A chart is usable only when every 5-minute bar from 9:30 to the cutoff is
 there; a missing bar means a halt or a thin stock. Null closes are dropped,
