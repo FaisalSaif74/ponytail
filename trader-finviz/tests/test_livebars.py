@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("livebars", os.path.join(HERE, "..", "livebars.py"))
@@ -124,12 +125,12 @@ class LimitRetry(Base):
 class BarCache(Base):
     def test_completed_5m_bars_reused_for_20_seconds(self):
         self.replies = [Resp(BARS), Resp("never used")]
-        first = L._bars_csv("MU", "i5", TOKEN)
-        self.assertEqual(L._bars_csv("MU", "i5", TOKEN), first)
+        first = L._bars_csv("MU", "i5", TOKEN, ttl=L.CACHE_TTL)
+        self.assertEqual(L._bars_csv("MU", "i5", TOKEN, ttl=L.CACHE_TTL), first)
         self.assertEqual(len(self.calls), 1)
         path = os.path.join(self.tmp, "MU-i5.csv")
         os.utime(path, (time.time() - 25, time.time() - 25))  # the file is 25 s old now
-        self.assertEqual(L._bars_csv("MU", "i5", TOKEN), "never used")
+        self.assertEqual(L._bars_csv("MU", "i5", TOKEN, ttl=L.CACHE_TTL), "never used")
         self.assertEqual(len(self.calls), 2)
 
     def test_live_bars_are_never_cached(self):
@@ -141,10 +142,47 @@ class BarCache(Base):
 
     def test_cache_file_holds_no_token(self):
         self.replies = [Resp(BARS)]
-        L._bars_csv("MU", "i5", TOKEN)
+        L._bars_csv("MU", "i5", TOKEN, ttl=L.CACHE_TTL)
         with open(os.path.join(self.tmp, "MU-i5.csv")) as fh:
             self.assertNotIn(TOKEN, fh.read())
         self.assertIn("auth=" + TOKEN, self.calls[0])       # the token travels only in the request
+
+
+class RetryAfter(Base):
+    def test_retry_after_header_is_obeyed(self):
+        err = urllib.error.HTTPError("u", 429, "x", {"Retry-After": "12"}, None)
+        self.replies = [err, Resp("ok")]
+        self.assertEqual(L._get("/x", {}, TOKEN), "ok")
+        self.assertEqual(self.sleeps, [12.0])
+
+    def test_retry_after_is_capped_and_defaults_to_five(self):
+        self.assertEqual(L._retry_after(urllib.error.HTTPError("u", 429, "x", {"Retry-After": "900"}, None)), 60.0)
+        self.assertEqual(L._retry_after(urllib.error.HTTPError("u", 429, "x", {"Retry-After": "soon"}, None)), 5.0)
+        self.assertEqual(L._retry_after(limited()), 5.0)
+
+
+class LiveStaysFresh(Base):
+    def test_ttl_zero_is_never_cached_even_for_5m(self):
+        self.replies = [Resp(BARS), Resp(BARS)]
+        L._bars_csv("MU", "i5", TOKEN, ttl=0)
+        L._bars_csv("MU", "i5", TOKEN, ttl=0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "MU-i5.csv")))
+
+    def test_rows_cache_expires_after_the_ttl(self):
+        L._cache.clear()
+        self.replies = [Resp(BARS), Resp(BARS)]
+        L.finviz_rows("MU", "i5", TOKEN, ttl=20)
+        L.finviz_rows("MU", "i5", TOKEN, ttl=20)
+        self.assertEqual(len(self.calls), 1)
+        self.now[0] += 21
+        old = time.time() - 25
+        os.utime(os.path.join(self.tmp, "MU-i5.csv"), (old, old))   # the disk copy ages too
+        L.finviz_rows("MU", "i5", TOKEN, ttl=20)
+        self.assertEqual(len(self.calls), 2)
+        L.finviz_rows("MU", "i5", TOKEN, ttl=0)               # a live price lookup always goes out
+        L.finviz_rows("MU", "i5", TOKEN, ttl=0)
+        self.assertEqual(len(self.calls), 4)
 
 
 class Snapshots(Base):
@@ -155,13 +193,20 @@ class Snapshots(Base):
         self.assertEqual(got["LLY"], (1419.17, -0.34, 601743))
         self.assertEqual(got["MU"][1], -7.59)
 
-    def test_chunks_of_twenty(self):
+    def test_whole_watchlist_is_one_request(self):
         syms = ["S%02d" % i for i in range(45)]
+        self.replies = [Resp(screen_csv([]))]
+        L.snapshot(syms, TOKEN)
+        self.assertEqual(len(self.calls), 1)                  # t=SYM1,SYM2,... in one export call
+        self.assertEqual(urllib.parse.unquote(self.calls[0]).split("t=")[1].split("&")[0].split(","), syms)
+
+    def test_chunks_of_snap_max(self):
+        syms = ["S%03d" % i for i in range(250)]
         self.replies = [Resp(screen_csv([])) for _ in range(3)]
         L.snapshot(syms, TOKEN)
-        self.assertEqual(len(self.calls), 3)                  # 20 + 20 + 5, not 45 requests
+        self.assertEqual(len(self.calls), 3)                  # 100 + 100 + 50
         for url in self.calls:
-            self.assertLessEqual(len(url.split("t=")[1].split("&")[0].split(",")), 20)
+            self.assertLessEqual(len(urllib.parse.unquote(url).split("t=")[1].split("&")[0].split(",")), L.SNAP_MAX)
 
     def test_spark_1d_batch_is_one_request(self):
         self.replies = [Resp(screen_csv([("LLY", "1419.17", "-0.34%", "601743"),
@@ -183,15 +228,48 @@ class Snapshots(Base):
         self.assertIn("quote_export", self.calls[0])
 
 
+class ScreenTickers(Base):
+    """finviz.py screen --tickers / --watchlist: the whole watchlist in one export call (t=A,B,...)."""
+    def setUp(self):
+        super().setUp()
+        sp = importlib.util.spec_from_file_location("finviz_cli", os.path.join(HERE, "..", "finviz.py"))
+        self.F = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(self.F)
+        self.F.livebars = L                      # the same module the test fakes, never the real network
+
+    def test_tickers_and_watchlist_merge_without_repeats(self):
+        wl = os.path.join(self.tmp, "watchlist.json")
+        with open(wl, "w") as fh:
+            json.dump({"hits": [{"symbol": "mu"}, {"symbol": "AMD"}, {"nosymbol": 1}]}, fh)
+        ns = type("A", (), {"tickers": "nvda, MU", "watchlist": wl})()
+        self.assertEqual(self.F.tickers(ns), ["NVDA", "MU", "AMD"])
+
+    def test_one_screener_request_for_many_tickers(self):
+        import sys
+        self.replies = [Resp(screen_csv([("MU", "100", "1.5%", "1000"), ("AMD", "50", "-1%", "2000")]))]
+        old = sys.argv
+        sys.argv = ["finviz.py", "screen", "--tickers", "MU,AMD,NVDA"]
+        try:
+            with __import__("contextlib").redirect_stdout(io.StringIO()):
+                self.F.main()
+        finally:
+            sys.argv = old
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("/export/screener", self.calls[0])
+        self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlparse(self.calls[0]).query)["t"], ["MU,AMD,NVDA"])
+
+
 class Models(unittest.TestCase):
     """Each trader skill's SKILL.md carries the model its job needs."""
     ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
     WANT = {"opus": ["trader-entry", "trader-exit", "trader-risk", "trader-analyst"],
             "sonnet": ["trader-news", "trader-timemachine", "trader-budget", "trader-broker"],
+            "opus+": ["review-losses"],
             "haiku": ["trader-dashboard", "trader-finviz", "trader-scanner", "trader-alerts", "trader-pelosi"]}
 
     def test_every_skill_has_its_model(self):
         for model, names in self.WANT.items():
+            model = model.rstrip("+")                      # "opus+": a second group with the same model
             for name in names:
                 with open(os.path.join(self.ROOT, name, "SKILL.md")) as fh:
                     lines = fh.read().split("\n")

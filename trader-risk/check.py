@@ -44,9 +44,16 @@ What blocks an entry (on top):
                 entry and a fresh price (under 15 minutes old), so a stale plan
                 cannot understate the risk
   reward:risk   (target - entry) / (entry - stop) under min_reward_risk
-  daily loss    the max losses at the stops of today's entries plus this one
-                over max_daily_loss_usd (win or lose, each counts in full)
-  trades        max_trades_per_day entries already placed today
+  daily loss    today's realized loss (trader/journal.csv) plus the max loss at the
+                stop of every entry still open, plus this one, over max_daily_loss_usd.
+                With no journal, each entry counts in full, win or lose
+  trades        max_trades_per_day (4) entries already placed today
+  pause         pause_after_losses (2) losing trades in a row: no new entries for
+                pause_minutes (30) after the last one
+  cooldown      no re-entry in a stock for reentry_cooldown_minutes (30) after it
+                closed at a loss
+  lessons       a rule in trader/lessons.md (written by /review-losses) that this
+                entry matches: "block" rules block, "warn" rules warn
   window        before no_entries_before or after no_entries_after (New York
                 time), or the market is closed (weekend, NYSE holiday, outside
                 9:30 to the close; on a 1:00 p.m. early close the window ends
@@ -60,6 +67,7 @@ so trader-broker only shows an order as ready if THIS exact order passed today.
 """
 
 import argparse
+import csv
 import datetime
 import hashlib
 import json
@@ -69,9 +77,10 @@ import sys
 
 DEFAULTS = {
     "budget": None, "cash_buffer_pct": 10, "max_position_pct": 75, "max_order_usd": 4000,
-    "min_order_usd": 5, "max_loss_per_trade_usd": 50, "max_daily_loss_usd": 150, "max_trades_per_day": 3,
+    "min_order_usd": 5, "max_loss_per_trade_usd": 50, "max_daily_loss_usd": 150, "max_trades_per_day": 4,
     "max_orders_per_day": 10, "min_reward_risk": 1.0, "require_stop": True,
-    "no_entries_before": "09:45", "no_entries_after": "15:30", "flat_by": "15:55",
+    "no_entries_before": "09:35", "no_entries_after": "15:15", "flat_by": "15:55",
+    "pause_after_losses": 2, "pause_minutes": 30, "reentry_cooldown_minutes": 30,
     "paper": True, "blocked": [], "allow_options": False, "allow_margin": False, "allow_short": False,
     "pdt_guard": False,
 }
@@ -368,13 +377,87 @@ def day_trades(state, today):
     return len(hits), hits
 
 
+# --- journal brakes (identical in trader-risk, trader-entry and trader-scanner; a test keeps them equal) ---
+def read_journal(path):
+    """trader/journal.csv -> [{"ticker", "exit": naive New York datetime, "pnl"}], oldest exit first."""
+    rows = []
+    try:
+        with open(path, newline="", encoding="utf-8") as fh:
+            for r in csv.DictReader(fh):
+                try:
+                    when = "%s %s" % (r["date"].strip(), (r.get("exit_time") or "00:00").strip()[:5])
+                    rows.append({"ticker": r["ticker"].strip().upper(), "pnl": float(r["pnl"]),
+                                 "exit": datetime.datetime.strptime(when, "%Y-%m-%d %H:%M")})
+                except (KeyError, ValueError, AttributeError):
+                    continue
+    except OSError:
+        return []
+    return sorted(rows, key=lambda r: r["exit"])
+
+
+def brakes(rows, now_et, losses=2, pause_min=30, reentry_min=30):
+    """Safety brakes from today's closed trades -> (pause_until, {ticker: cooldown_until}, net P&L today).
+    pause_until: after `losses` losing trades in a row, no new entries for pause_min minutes after the last
+    one. cooldown: no re-entry in a stock for reentry_min minutes after it closed at a loss."""
+    today = [r for r in rows if r["exit"].date() == now_et.date()]
+    run = 0
+    for r in reversed(today):
+        if r["pnl"] >= 0:
+            break
+        run += 1
+    pause = None
+    if losses and run >= losses and today[-1]["exit"] + datetime.timedelta(minutes=pause_min) > now_et:
+        pause = today[-1]["exit"] + datetime.timedelta(minutes=pause_min)
+    cool = {}
+    for r in today:
+        until = r["exit"] + datetime.timedelta(minutes=reentry_min)
+        if r["pnl"] < 0 and until > now_et:
+            cool[r["ticker"]] = max(until, cool.get(r["ticker"], until))
+    return pause, cool, round(sum(r["pnl"] for r in today), 2)
+# --- end journal brakes ---
+
+
+# --- lessons rules (identical in trader-risk and trader-entry; a test keeps them equal) ---
+def read_lessons(path):
+    """The rules block of trader/lessons.md (<!-- lessons-rules [...] -->) -> list of rule dicts ([] if none)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            m = re.search(r"<!--\s*lessons-rules\s*(\[.*?\])\s*-->", fh.read(), re.S)
+        rules = json.loads(m.group(1)) if m else []
+    except (OSError, ValueError):
+        return []
+    return [r for r in rules if isinstance(r, dict)]
+
+
+def lesson_hits(rules, hhmm, stop_pct=None, spy_trend=None):
+    """The rules this entry matches -> [(level, text)], "block" ones first. hhmm is New York "10:05"."""
+    hits = []
+    for r in rules:
+        k = r.get("kind")
+        if k == "time":
+            ok = r.get("from", "00:00") <= hhmm < r.get("to", "24:00")
+        elif k == "stop_pct":
+            ok = stop_pct is not None and r.get("min", 0) <= stop_pct < r.get("max", 1e9)
+        elif k == "spy_trend":
+            ok = spy_trend is not None and spy_trend == r.get("value")
+        else:
+            ok = False
+        if ok:
+            hits.append((r.get("level", "warn"), str(r.get("text", k))))
+    return sorted(hits, key=lambda h: h[0] != "block")
+# --- end lessons rules ---
+
+
 # ---------------------------------------------------------------- the check
 
-def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None):
+def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None,
+          journal=None, lessons=None, spy_trend=None):
     """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
 
     now          naive UTC (default: the real clock); its New York date is "today"
-    price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh"""
+    price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh
+    journal      read_journal() rows: today's closed trades drive the loss brakes and the daily loss
+    lessons      read_lessons() rules; spy_trend "up" / "down" / "flat" lets trend rules match"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
@@ -394,7 +477,27 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                             "the daily loss" % (r.get("side"), r.get("symbol")))
         else:
             loss_today += ml
+    pause_until, cooldown, net_today = brakes(journal or [], now_et, int(c.get("pause_after_losses") or 0),
+                                              int(c.get("pause_minutes") or 0),
+                                              int(c.get("reentry_cooldown_minutes") or 0))
+    if journal:    # a closed trade counts at its real result, not its planned loss; an open one at its stop
+        closed = {}
+        for r in journal:
+            if r["exit"].date() == now_et.date():
+                closed[r["ticker"]] = closed.get(r["ticker"], 0) + 1
+        seen_e, open_loss = {}, 0.0
+        for r in entries_today:
+            s_ = str(r.get("symbol", "")).upper()
+            seen_e[s_] = seen_e.get(s_, 0) + 1
+            if seen_e[s_] > closed.get(s_, 0):
+                open_loss += _f(r.get("max_loss")) or 0.0
+        loss_today = open_loss + max(0.0, -net_today)
+    else:
+        closed = {}
     placed_keys = {(str(r.get("symbol", "")).upper(), r.get("side")) for r in done_today}
+    for s_, n_ in closed.items():   # every entry in a stock is closed: it may be entered again (after its cooldown)
+        if n_ >= sum(1 for r in entries_today if str(r.get("symbol", "")).upper() == s_):
+            placed_keys.discard((s_, "buy"))
     win_reasons, win_warns = window_check(now_et, c)
     pdt_n, pdt_list = day_trades(state, today) if c.get("pdt_guard") else (0, [])
     seen = set()
@@ -623,6 +726,15 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if cap_t and len(entries_today) + batch_entries >= cap_t:
                 later.append("trades: %d entries placed today plus %d passed earlier in this batch, your limit "
                              "is %d a day" % (len(entries_today), batch_entries, cap_t))
+            if pause_until:
+                later.append("pause: %d losses in a row today; no new entries until %s New York"
+                             % (int(c.get("pause_after_losses") or 0), pause_until.strftime("%H:%M")))
+            if sym in cooldown:
+                later.append("cooldown: %s was closed at a loss; no re-entry until %s New York"
+                             % (sym, cooldown[sym].strftime("%H:%M")))
+            stop_pct = risk_ps / ref * 100 if risk_ps and ref else None
+            for level, text in lesson_hits(lessons or [], now_et.strftime("%H:%M"), stop_pct, spy_trend):
+                (later if level == "block" else warns).append("lessons: " + text)
             later.extend(win_reasons)
             if c.get("pdt_guard") and pdt_n >= 3:
                 later.append("pdt: %d day trades in the last 5 business days (%s); a 4th trips the "
@@ -773,6 +885,9 @@ def main(argv=None):
                     help="your account; if missing, a fresh account funded with the budget")
     ap.add_argument("--prices", default="trader/prices.json")
     ap.add_argument("--state", default="trader/state/broker.json", help="what trader-broker placed today")
+    ap.add_argument("--journal", default="trader/journal.csv", help="closed trades (trader-broker writes it)")
+    ap.add_argument("--lessons", default="trader/lessons.md", help="rules from /review-losses")
+    ap.add_argument("--spy-trend", choices=["up", "down", "flat"], help="today's SPY trend, for lessons that name it")
     ap.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
     ap.add_argument("--today", help="YYYY-MM-DD (default: today in New York)")
     ap.add_argument("--out", default="trader/state/risk.json", help="where the verdicts are recorded")
@@ -792,7 +907,8 @@ def main(argv=None):
         pdoc = read_json(a.prices, "prices", required=False) or {}
         prices, times = load_prices(pdoc)
         state = read_json(a.state, "broker state", required=False)
-        res = check(orders, cfg, portfolio, prices, state, a.today, now, times)
+        res = check(orders, cfg, portfolio, prices, state, a.today, now, times,
+                    read_journal(a.journal), read_lessons(a.lessons), a.spy_trend)
         if pdoc.get("as_of"):
             res["prices_as_of"] = pdoc["as_of"]
         if not a.no_write:

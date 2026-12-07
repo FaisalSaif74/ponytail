@@ -54,6 +54,7 @@ is a real yes for that order, builds the flatten ticket, and keeps the log in
 | `trader/state/risk.json` | trader-risk's verdicts; only a PASS from today is READY |
 | `trader/state/broker.json` | every yes, no, placed, failed and filled, with each entry's max loss |
 | `trader/portfolio.json` | cash and shares, updated by `fill` and by `result --filled-qty` |
+| `trader/journal.csv` | one row per closed trade, appended by every SELL fill: date, ticker, entry and exit time, setup, SPY trend, entry and exit price, P&L, R-multiple, exit reason (plus shares and stop). Feeds `/review-losses`, the dashboard and trader-risk's brakes |
 | `trader/plan.json` | the flat-by time for `flatten` |
 
 ## Setup A: Alpaca (official MCP server, Claude Desktop)
@@ -159,7 +160,12 @@ that draft orders to Needs approval too.
 - trader-alerts watches the stop, the target and the flat-by time
   (`alerts.py add --from-plan`). The bracket's own orders do the stopping.
 - When the stop-loss or the take-profit fills, record it:
-  `ticket.py fill --symbol TSLA --side sell --qty 8 --price 358.32`.
+  `ticket.py fill --symbol TSLA --side sell --qty 8 --price 358.32 --spy-trend up`.
+  A sell closes that stock's open buy fills first in, first out and appends each
+  closed trade to `trader/journal.csv`, a loss or a win. Pass `--spy-trend
+  up|down|flat` (SPY's direction that day), `--setup` and `--exit-reason
+  stop|target|flat|manual` when you know them; otherwise the setup comes from
+  the plan, the reason from the stop and target, and the trend is `unknown`.
 - By `flat_by` (15:55 New York), anything still open gets closed:
   1. Ask Alpaca how many shares are held: `get_open_position` (read only).
   2. `ticket.py flatten --symbol TSLA --qty 8` writes a market sell for those

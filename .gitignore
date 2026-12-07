@@ -28,3 +28,7 @@ benchmarks/agentic/fixtures/
 # Claude Code writes these when it loads the band's hooks module from this folder
 .claude-plugin/types/
 /tsconfig.json
+
+# trader runtime data (config, plans, journal, logs)
+/trader/*
+!/trader/log_task.py

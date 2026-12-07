@@ -20,9 +20,11 @@ Use it as a wrapper:  python3 livebars.py SCRIPT [args...]
 (CLAUDE-rule.md tells Claude to always run the trader skills this way.)
 TRADER_DATA=yahoo turns it off for one run.
 
-Limits: requests are spaced 0.6 s apart; a limit warning waits 5 s and retries
-(twice); completed 5-minute bars are cached 20 s on disk (never the token); many
-tickers in one spark 1d request (quotes only) go out as one screener request per 20.
+Limits: every Finviz request goes through _send: spaced 0.6 s apart; HTTP 429 waits
+the Retry-After header (default 5 s) and retries twice. Completed 5-minute bars are
+cached 20 s on disk (never the token); 1-minute bars and quotes are always live
+(ttl 0); many tickers in one spark 1d request (quotes only) go out as one screener
+request per 100.
 Token: FINVIZ_AUTH, else ~/.config/finviz/token. With no token, or if Finviz
 fails, the request goes to Yahoo as before and a note goes to stderr.
 Standard library only.
@@ -61,7 +63,8 @@ PAUSE = 0.6                # seconds between Finviz requests
 RETRY_WAIT, RETRIES = 5.0, 2   # after a limit warning: wait, then retry this many times
 CACHE_TTL = 20             # seconds a completed 5-minute bar set is reused; live bars are never cached
 CACHE_DIR = os.path.expanduser("~/.cache/trader-finviz")
-SNAP_MAX = 20              # tickers per batched screener request
+DAILY_TTL = 300            # seconds daily bars are reused inside one process (history does not move intraday)
+SNAP_MAX = 100             # tickers per batched screener request
 _clock, _sleep = time.monotonic, time.sleep     # tests swap these
 _last = [0.0]
 
@@ -86,16 +89,21 @@ def token():
     return tok or None
 
 
-def _get(path, params, tok, want="csv"):
-    """One Finviz request, paced PAUSE seconds after the last; a limit warning waits and retries."""
-    q = dict(params, auth=tok)
-    req = urllib.request.Request(ELITE + path + "?" + urllib.parse.urlencode(q),
-                                 headers={"User-Agent": UA, "Accept": "text/csv"})
+def _retry_after(err):
+    """Seconds from a 429's Retry-After header (a number; a date or junk means RETRY_WAIT), at most 60."""
+    v = str((getattr(err, "headers", None) or {}).get("Retry-After", "")).strip()
+    return min(float(v), 60.0) if v.replace(".", "", 1).isdigit() else RETRY_WAIT
+
+
+def _send(req, want="csv"):
+    """The one door to Finviz: paced PAUSE seconds after the last request; HTTP 429 or a limit page
+    waits Retry-After (default RETRY_WAIT) and retries RETRIES times. Returns the body text."""
     for attempt in range(RETRIES + 1):
         wait = PAUSE - (_clock() - _last[0])
         if wait > 0:
             _sleep(wait)
         _last[0] = _clock()
+        again = RETRY_WAIT
         try:
             with _real_urlopen(req, timeout=60) as r:
                 body = r.read().decode("utf-8-sig", "replace")
@@ -106,18 +114,25 @@ def _get(path, params, tok, want="csv"):
         except urllib.error.HTTPError as e:
             if e.code != 429:
                 raise RuntimeError("Finviz Elite HTTP %d" % e.code) from None
+            again = _retry_after(e)
         if attempt < RETRIES:
-            note("Finviz limit reached: waiting %gs, then retrying" % RETRY_WAIT)
-            _sleep(RETRY_WAIT)
+            note("Finviz limit reached: waiting %gs, then retrying" % again)
+            _sleep(again)
     raise RuntimeError("Finviz Elite rate limit: still refused after %d tries" % (RETRIES + 1))
 
 
-def _bars_csv(sym, period, tok):
-    """quote_export text. Completed 5-minute bars come from a 20-second file cache; 1-minute and daily are live."""
-    if period != "i5":
+def _get(path, params, tok, want="csv"):
+    q = dict(params, auth=tok)
+    return _send(urllib.request.Request(ELITE + path + "?" + urllib.parse.urlencode(q),
+                                        headers={"User-Agent": UA, "Accept": "text/csv"}), want)
+
+
+def _bars_csv(sym, period, tok, ttl=0):
+    """quote_export text. With ttl > 0, 5-minute bars come from a file cache that old; otherwise live."""
+    if period != "i5" or ttl <= 0:
         return _get("/quote_export.ashx", {"t": sym, "p": period}, tok)
     path = os.path.join(CACHE_DIR, re.sub(r"[^A-Z0-9.-]", "_", sym) + "-" + period + ".csv")
-    if os.path.exists(path) and time.time() - os.path.getmtime(path) < CACHE_TTL:
+    if os.path.exists(path) and time.time() - os.path.getmtime(path) < ttl:
         with open(path) as fh:
             return fh.read()
     text = _get("/quote_export.ashx", {"t": sym, "p": period}, tok)
@@ -127,23 +142,28 @@ def _bars_csv(sym, period, tok):
     return text
 
 
-def finviz_rows(sym, period, tok):
-    """quote_export -> [(datetime NY, o, h, l, c, v)], cached per run."""
+def finviz_rows(sym, period, tok, ttl=None):
+    """quote_export -> [(datetime NY, o, h, l, c, v)]. ttl = seconds a fetched set is reused: completed
+    5-minute bars CACHE_TTL (also on disk), daily bars DAILY_TTL, 1-minute bars and quotes 0 (always live)."""
+    if ttl is None:
+        ttl = {"i5": CACHE_TTL, "d": DAILY_TTL}.get(period, 0)
     key = (sym, period)
-    if key not in _cache:
-        rows = []
-        for rec in csv.DictReader(io.StringIO(_bars_csv(sym, period, tok))):
-            stamp = rec["Date"].replace(" AM", "").replace(" PM", "")
-            fmt = "%m/%d/%Y %H:%M" if " " in stamp else "%m/%d/%Y"
-            when = dt.datetime.strptime(stamp, fmt).replace(tzinfo=NY)
-            if " " not in stamp:
-                when = when.replace(hour=9, minute=30)     # a daily bar is stamped at the open
-            rows.append((when, float(rec["Open"]), float(rec["High"]), float(rec["Low"]),
-                         float(rec["Close"]), int(float(rec["Volume"] or 0))))
-        if not rows:
-            raise RuntimeError("no bars for %s" % sym)
-        _cache[key] = rows
-    return _cache[key]
+    hit = _cache.get(key)
+    if ttl > 0 and hit and _clock() - hit[0] < ttl:
+        return hit[1]
+    rows = []
+    for rec in csv.DictReader(io.StringIO(_bars_csv(sym, period, tok, ttl))):
+        stamp = rec["Date"].replace(" AM", "").replace(" PM", "")
+        fmt = "%m/%d/%Y %H:%M" if " " in stamp else "%m/%d/%Y"
+        when = dt.datetime.strptime(stamp, fmt).replace(tzinfo=NY)
+        if " " not in stamp:
+            when = when.replace(hour=9, minute=30)     # a daily bar is stamped at the open
+        rows.append((when, float(rec["Open"]), float(rec["High"]), float(rec["Low"]),
+                     float(rec["Close"]), int(float(rec["Volume"] or 0))))
+    if not rows:
+        raise RuntimeError("no bars for %s" % sym)
+    _cache[key] = (_clock(), rows)
+    return rows
 
 
 def prev_close(sym, tok, day):
@@ -156,7 +176,7 @@ def chart_result(sym, interval, rng, tok):
     quote_only = interval == "1d" and rng == "1d"       # the alerts' quote
     if interval in STEP or quote_only:
         step = "1m" if quote_only else interval
-        bars = [r for r in finviz_rows(sym, "i1" if step == "1m" else "i5", tok)
+        bars = [r for r in finviz_rows(sym, "i1" if step == "1m" else "i5", tok, 0 if quote_only else None)
                 if OPEN <= r[0].time() < CLOSE]
     elif interval == "1d":
         bars = finviz_rows(sym, "d", tok)

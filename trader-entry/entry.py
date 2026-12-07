@@ -30,8 +30,9 @@ above the level yet); expired (no trigger by no_entries_after, default 15:30;
 on a 1:00 p.m. early close the cutoff moves up three hours with the close);
 no-data (the market is closed today or Yahoo sent no bars).
 
-trader/config.json (optional): "no_entries_before" (09:45) and
-"no_entries_after" (15:30), New York time.
+trader/config.json (optional): "no_entries_before" (09:35) and
+"no_entries_after" (15:15), New York time; "pause_after_losses" (2), "pause_minutes" (30) and
+"reentry_cooldown_minutes" (30) with trader/journal.csv hold a trigger back (BLOCKED line).
 
 watch wakes just after each bar closes (bars only change then), re-polls every
 --every seconds (default 30) while Yahoo has not posted the new bar, prints one
@@ -51,6 +52,7 @@ trigger, 1 otherwise. watchlist 0 when at least one symbol triggered.
 """
 
 import argparse
+import csv
 import datetime
 import gzip
 import json
@@ -68,7 +70,7 @@ GRACE = 2        # seconds after a bar closes before watch asks for it
 SETTLE = 60      # seconds a closed bar may wait for Yahoo's data to catch up
 HOSTS = ("query2", "query1")
 INTERVALS = {"1m": 60, "5m": 300}
-DEFAULTS = {"no_entries_before": "09:45", "no_entries_after": "15:30"}
+DEFAULTS = {"no_entries_before": "09:35", "no_entries_after": "15:15"}
 EPOCH = datetime.datetime(1970, 1, 1)
 
 NYSE_HOLIDAYS = {
@@ -374,6 +376,77 @@ def get_chart(sym, interval, day=None, offline=None, today=None):
 
 # ---------------------------------------------------------------- the rule
 
+# --- journal brakes (identical in trader-risk, trader-entry and trader-scanner; a test keeps them equal) ---
+def read_journal(path):
+    """trader/journal.csv -> [{"ticker", "exit": naive New York datetime, "pnl"}], oldest exit first."""
+    rows = []
+    try:
+        with open(path, newline="", encoding="utf-8") as fh:
+            for r in csv.DictReader(fh):
+                try:
+                    when = "%s %s" % (r["date"].strip(), (r.get("exit_time") or "00:00").strip()[:5])
+                    rows.append({"ticker": r["ticker"].strip().upper(), "pnl": float(r["pnl"]),
+                                 "exit": datetime.datetime.strptime(when, "%Y-%m-%d %H:%M")})
+                except (KeyError, ValueError, AttributeError):
+                    continue
+    except OSError:
+        return []
+    return sorted(rows, key=lambda r: r["exit"])
+
+
+def brakes(rows, now_et, losses=2, pause_min=30, reentry_min=30):
+    """Safety brakes from today's closed trades -> (pause_until, {ticker: cooldown_until}, net P&L today).
+    pause_until: after `losses` losing trades in a row, no new entries for pause_min minutes after the last
+    one. cooldown: no re-entry in a stock for reentry_min minutes after it closed at a loss."""
+    today = [r for r in rows if r["exit"].date() == now_et.date()]
+    run = 0
+    for r in reversed(today):
+        if r["pnl"] >= 0:
+            break
+        run += 1
+    pause = None
+    if losses and run >= losses and today[-1]["exit"] + datetime.timedelta(minutes=pause_min) > now_et:
+        pause = today[-1]["exit"] + datetime.timedelta(minutes=pause_min)
+    cool = {}
+    for r in today:
+        until = r["exit"] + datetime.timedelta(minutes=reentry_min)
+        if r["pnl"] < 0 and until > now_et:
+            cool[r["ticker"]] = max(until, cool.get(r["ticker"], until))
+    return pause, cool, round(sum(r["pnl"] for r in today), 2)
+# --- end journal brakes ---
+
+
+# --- lessons rules (identical in trader-risk and trader-entry; a test keeps them equal) ---
+def read_lessons(path):
+    """The rules block of trader/lessons.md (<!-- lessons-rules [...] -->) -> list of rule dicts ([] if none)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            m = re.search(r"<!--\s*lessons-rules\s*(\[.*?\])\s*-->", fh.read(), re.S)
+        rules = json.loads(m.group(1)) if m else []
+    except (OSError, ValueError):
+        return []
+    return [r for r in rules if isinstance(r, dict)]
+
+
+def lesson_hits(rules, hhmm, stop_pct=None, spy_trend=None):
+    """The rules this entry matches -> [(level, text)], "block" ones first. hhmm is New York "10:05"."""
+    hits = []
+    for r in rules:
+        k = r.get("kind")
+        if k == "time":
+            ok = r.get("from", "00:00") <= hhmm < r.get("to", "24:00")
+        elif k == "stop_pct":
+            ok = stop_pct is not None and r.get("min", 0) <= stop_pct < r.get("max", 1e9)
+        elif k == "spy_trend":
+            ok = spy_trend is not None and spy_trend == r.get("value")
+        else:
+            ok = False
+        if ok:
+            hits.append((r.get("level", "warn"), str(r.get("text", k))))
+    return sorted(hits, key=lambda h: h[0] != "block")
+# --- end lessons rules ---
+
+
 def read_config(path):
     cfg = dict(DEFAULTS)
     if path and os.path.exists(path):
@@ -552,6 +625,35 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     return res
 
 
+def apply_gate(res, now_utc, a, cfg):
+    """After a trigger: say if the loss brakes or a lesson stand in the way. Adds res["gate"] =
+    {"blocked": [...], "warnings": [...]}; the status stays "triggered" (the bar did close above).
+    trader-risk enforces the same rules again before any order."""
+    gate = {"blocked": [], "warnings": []}
+    res["gate"] = gate
+    if res.get("status") != "triggered":
+        return gate
+    now_et = to_eastern(now_utc).replace(tzinfo=None)
+    pause, cool, _ = brakes(read_journal(a.journal), now_et,
+                            int(cfg.get("pause_after_losses", 2)), int(cfg.get("pause_minutes", 30)),
+                            int(cfg.get("reentry_cooldown_minutes", 30)))
+    if pause:
+        gate["blocked"].append("pause: %d losses in a row today; no new entries until %s New York"
+                               % (int(cfg.get("pause_after_losses", 2)), pause.strftime("%H:%M")))
+    sym = res["symbol"].upper()
+    if sym in cool:
+        gate["blocked"].append("cooldown: %s was closed at a loss; no re-entry until %s New York"
+                               % (sym, cool[sym].strftime("%H:%M")))
+    orr = res.get("opening_range") or {}
+    trig = res.get("trigger") or {}
+    stop_pct = None
+    if orr.get("high") and orr.get("low") and trig.get("price"):   # the default stop: the range midpoint
+        stop_pct = (trig["price"] - (orr["high"] + orr["low"]) / 2.0) / trig["price"] * 100
+    for level, text in lesson_hits(read_lessons(a.lessons), now_et.strftime("%H:%M"), stop_pct, a.spy_trend):
+        gate["blocked" if level == "block" else "warnings"].append("lessons: " + text)
+    return gate
+
+
 def public(res):
     """The result without the internal bar list, ready for JSON."""
     return {k: v for k, v in res.items() if not k.startswith("_")}
@@ -566,7 +668,8 @@ def entry_doc(res, now_utc):
             "bar_index": t.get("bar_index"), "price": t.get("price"), "level": res.get("level"),
             "interval": res["interval"],
             "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
-            "source": "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
+            "source": "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason"),
+            "gate": res.get("gate")}
 
 
 def write_json(path, doc):
@@ -589,6 +692,12 @@ def setup_name(res):
     if res["setup"] == "orb":
         return "opening-range breakout (%d-minute range)" % res["or_minutes"]
     return "close above $%.2f" % res["level"] if res["level"] is not None else "close above a level"
+
+
+def gate_lines(res):
+    g = res.get("gate") or {}
+    return ["BLOCKED by your own rules: " + x for x in g.get("blocked", [])] + \
+           ["Warning: " + x for x in g.get("warnings", [])]
 
 
 def describe(res):
@@ -639,6 +748,7 @@ def describe(res):
             out.append("No entry on this setup today. Nothing was placed.")
         if res.get("next_open"):
             out.append("Next open: %s New York." % res["next_open"])
+    out.extend(gate_lines(res))
     if res.get("early_close"):
         out.append("Early close today at 1:00 p.m. (%s): no new entries after %s." % (
             res["early_close"], res["no_entries_after"]))
@@ -810,6 +920,7 @@ def cmd_check(a):
     sym = a.symbol.upper()
     chart, now = _load(a, sym, parse_now(a.now) if a.now else None)
     res = evaluate(chart, now, **opts)
+    apply_gate(res, now, a, cfg)
     if a.write:
         write_json(a.write, entry_doc(res, now))
     if a.json:
@@ -819,6 +930,8 @@ def cmd_check(a):
             print(line)
         if a.write:
             print("Wrote %s (status %s)." % (a.write, res["status"]))
+    if (res.get("gate") or {}).get("blocked"):
+        return 2                       # triggered, but your own brakes or lessons say no
     return 0 if res["status"] == "triggered" else 1
 
 
@@ -847,6 +960,7 @@ def cmd_watch(a):
         until = datetime.datetime.combine(to_eastern(now_fn()).date(), t)
 
     def on_trigger(res, now):
+        apply_gate(res, now, a, cfg)
         write_json(a.out, entry_doc(res, now))
         print("Wrote %s." % a.out, flush=True)
 
@@ -886,7 +1000,9 @@ def cmd_watchlist(a):
             if i and not a.offline:
                 _sleep(PAUSE)
             chart, when = _load(a, sym, now)
-            rows.append((sym, evaluate(chart, when, **o), None))
+            r_ = evaluate(chart, when, **o)
+            apply_gate(r_, when, a, cfg)
+            rows.append((sym, r_, None))
         except EntryError as e:
             rows.append((sym, None, str(e)))
     if a.json:
@@ -925,6 +1041,9 @@ def main(argv=None):
         p.add_argument("--now", help='pretend it is this New York time, e.g. "2026-10-19 10:15"')
         p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON (.json/.json.gz) or a folder")
         p.add_argument("--config", default="trader/config.json")
+        p.add_argument("--journal", default="trader/journal.csv", help="closed trades, for the loss brakes")
+        p.add_argument("--lessons", default="trader/lessons.md", help="rules from /review-losses")
+        p.add_argument("--spy-trend", choices=["up", "down", "flat"], help="today's SPY trend (lessons)")
 
     p = sub.add_parser("check", help="the setup's status right now")
     p.add_argument("symbol")
