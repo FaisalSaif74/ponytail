@@ -380,7 +380,8 @@ def load_live(base, pages=FILL_PAGES):
     return {
         "account": api_get(base, "/v2/account"),
         "positions": api_get(base, "/v2/positions") or [],
-        "orders": api_get(base, "/v2/orders", {"status": "open", "nested": "true", "limit": 500}) or [],
+        # status=all: "open" leaves out the held second leg of a bracket, which is the live stop
+        "orders": api_get(base, "/v2/orders", {"status": "all", "nested": "true", "limit": 500}) or [],
         "fills": fetch_fills(base, pages),
         "source": base,
     }
