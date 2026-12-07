@@ -311,7 +311,7 @@ class LiveLoader(unittest.TestCase):
         self.assertEqual(path, "/v2/account")
         self.assertEqual(headers.get("Apca-api-key-id"), "test-key")
         orders_q = next(c[1] for c in fake.calls if c[0] == "/v2/orders")
-        self.assertEqual((orders_q["status"], orders_q["nested"]), ("open", "true"))
+        self.assertEqual((orders_q["status"], orders_q["nested"]), ("all", "true"))   # open would hide held bracket legs
 
     def test_page_token_follows_last_id(self):
         fake = FakeHTTP(page=3)
