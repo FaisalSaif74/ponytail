@@ -1,0 +1,14 @@
+{
+ "account_number": "PA0TEST0000",
+ "status": "ACTIVE",
+ "currency": "USD",
+ "equity": "100250.50",
+ "last_equity": "100000",
+ "cash": "80000.00",
+ "buying_power": "320000.00",
+ "regt_buying_power": "160000.00",
+ "daytrading_buying_power": "400000.00",
+ "multiplier": "4",
+ "initial_margin": "12000.00",
+ "maintenance_margin": "7200.50"
+}

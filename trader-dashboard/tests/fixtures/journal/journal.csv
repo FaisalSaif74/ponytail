@@ -1,0 +1,4 @@
+date,ticker,side,shares,entry_price,exit_price,stop_price,realized_pl,r
+2026-12-05,AAPL,long,10,100,103,99,,
+2026-12-06,tsla,short,5,200,204,202,,
+2026-12-07T10:30:00-05:00,MSFT,buy,2,450,450,,0,
