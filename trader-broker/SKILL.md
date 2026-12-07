@@ -137,6 +137,25 @@ submits orders directly to the market. So with IBKR the final yes happens in
 IBKR as well. Set `"broker": "ibkr"` in `trader/config.json`. Set its tools
 that draft orders to Needs approval too.
 
+## Options (Alpaca paper only)
+
+An option order from `trader-budget --instrument option` shows as a ticket
+like `BUY TO OPEN 1 contract of MU261211P00660000 MU 660 Put, expires
+2026-12-11 (100 shares each), limit 0.45 (bid 0.44 / ask 0.46, midpoint 0.45)`,
+with the whole premium as the max loss, the break-even, the stock's stop and
+target, and the 3:50 p.m. forced close. It is READY only on the PAPER account
+(`"paper": true`) and still needs the user's own "yes". The JSON is the body
+for Alpaca's `POST /v2/orders` (paper API) with the OCC symbol, `type:
+limit`, `time_in_force: day` and `position_intent: buy_to_open`.
+
+- Fills: `ticket.py fill --symbol MU261211P00660000 --side buy --qty 1 --price
+  0.45` (cash moves by price x 100 a contract).
+- Out by 3:50: `ticket.py flatten --symbol MU261211P00660000 --limit <mid now>`
+  builds the sell-to-close ticket; then trader-risk and the user's yes.
+- The sell fill writes the trade to `trader/journal.csv` with the underlying
+  as `ticker`, `instrument: option`, `option_symbol`, P&L x 100 and R against
+  the plan's option stop price.
+
 ## Steps: the entry
 
 1. `ticket.py show`. Only READY tickets go to the user. A ticket that is NOT
@@ -215,5 +234,7 @@ buttons: Allow once, Deny. Allow once sends it to the paper account. The
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
   user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
   (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
+- No margin, short selling or leverage unless the config allows it and the user confirms. Options: long
+  Calls and long Puts only, through `--instrument option` (or `"allow_options": true`), on the Alpaca
+  paper account, with the user's explicit yes. Never written (sold to open) options.
 - Broker keys live in environment variables or the Claude Desktop config, never in the chat.

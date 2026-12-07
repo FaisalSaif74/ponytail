@@ -8,7 +8,10 @@ description: >-
   cent, and sets the target at 2R (or 1R, or your price). Refuses a stop at or
   above the entry, a target at or below it, or a stop too tight to survive the
   spread, and says why. Writes trader/plan.json for the Time Machine, the
-  Budget Manager and Price Alerts. Long side only. Use when the user says
+  Budget Manager and Price Alerts. Stocks long only; with --instrument option
+  it also plans a long Call (bullish) or long Put (bearish): picks a liquid
+  0.35-0.45 delta contract from Alpaca, works out the break-even and maps the
+  stock's stop and target to option prices. Use when the user says
   "where's my stop", "set my stop and target", "plan the exit", "when do I get
   out", "stop loss", "what's my R", "risk reward", or right after
   /trader-entry triggers, before /trader-timemachine.
@@ -66,10 +69,38 @@ A level setup has no opening range to lean on, so it needs a stop you name.
 - **Refused, with the reason.** A stop at or above the entry. A target at or
   below it. A risk under 0.05% of the price: too tight to survive the
   spread, normal wiggle would stop you out. An entry.json that has not
-  triggered (unless you give `--entry`). A short: v2 plans longs only.
+  triggered (unless you give `--entry`). A bearish stock plan: it is a Put
+  (`--instrument option`), never a short sale.
 - **Flat by.** 15:55 by default (or `flat_by` in the config). Out by then,
   win or lose, no overnight hold. On a 1:00 p.m. early close it moves up to
   12:55. An entry at or after the flat-by time is refused.
+
+## Options: `--instrument option`
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --instrument option --write        # Call or Put from entry.json
+python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --instrument option --direction bear --symbol MU \
+    --entry 650.10 --or-high 672.30 --or-low 653.88 --target 1R --write
+```
+
+1. The stock's stop and target are set first, as always (for a bear: the
+   stop ABOVE the entry, rounded up; `or-low` means the range high).
+2. `options.py` reads Alpaca's option snapshots (indicative feed: bid, ask,
+   delta, gamma, IV) and contracts (open interest) with `APCA_API_KEY_ID` /
+   `APCA_API_SECRET_KEY`. `--chain FILE` reads a saved chain instead.
+3. It keeps Calls (bull) or Puts (bear) expiring in `option_min_dte` to
+   `option_max_dte` days (1 to 10), |delta| 0.35 to 0.45, and a tight market:
+   a spread over **$0.05** or over **5 %** of the mid is rejected
+   (`max_option_spread_usd`, `max_option_spread_pct`). Nearest expiry wins,
+   then delta closest to 0.40. `--contract OCC` picks one yourself.
+4. The plan gets `"instrument": "option"` and an `option` block: the limit
+   (bid/ask midpoint), break-even at expiration (strike + premium for a Call,
+   strike - premium for a Put), and the stock's stop and target mapped to
+   option prices (Black-Scholes with the volatility the mid implies).
+5. Options are flat by **3:50 p.m. ET** (`option_flat_by`), whatever
+   `flat_by` says.
+
+No liquid contract is a refusal that names the closest ones and why.
 
 ## Steps
 
@@ -114,7 +145,7 @@ sizes it: a $50 max loss per trade buys floor(50 / 5.86) = 8 shares.
   never prints a P&L or a return.
 - Nothing here promises winning trades or money. A 1R target is not a
   prediction that the price gets there.
-- Long side only. v2 plans longs only.
+- Stocks long only. Bearish = a long Put (`--instrument option`).
 
 ## What it never does
 
@@ -129,5 +160,7 @@ make a plan pass, and never calls a stop a guarantee.
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
   user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
   (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
+- No margin, short selling or leverage unless the config allows it and the user confirms. Options: long
+  Calls and long Puts only, through `--instrument option` (or `"allow_options": true`), on the Alpaca
+  paper account, with the user's explicit yes. Never written (sold to open) options.
 - Broker keys live in environment variables or the Claude Desktop config, never in the chat.

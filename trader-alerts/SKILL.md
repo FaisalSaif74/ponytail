@@ -102,6 +102,14 @@ Daylight saving time is worked out in the tool, so it needs no time zone
 files and ignores the computer's own zone. For any other year it says the
 holiday list is unknown.
 
+## Options
+
+`alerts.py add --from-plan` on an option plan watches the UNDERLYING stock:
+for a Put (bearish) the stop rings when the stock rises to it and the target
+when it falls to it; for a Call the usual way round. The time alert is the
+**3:50 p.m. forced close** and its message names the contract to flatten
+(`ticket.py flatten --symbol <OCC>`).
+
 ## Steps
 
 1. Right after trader-exit writes the plan, run `add --from-plan`. Confirm
@@ -157,5 +165,7 @@ live, and never predicts where a price is going.
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
   user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
   (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
+- No margin, short selling or leverage unless the config allows it and the user confirms. Options: long
+  Calls and long Puts only, through `--instrument option` (or `"allow_options": true`), on the Alpaca
+  paper account, with the user's explicit yes. Never written (sold to open) options.
 - Broker keys live in environment variables or the Claude Desktop config, never in the chat.

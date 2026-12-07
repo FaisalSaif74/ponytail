@@ -7,7 +7,9 @@ description: >-
   that CLOSES above the range high, or above a level you give it (like a
   20-day high from the scanner), with an optional volume check. Says waiting
   and how far, triggered with the time and the price, expired, or not open
-  yet, and writes trader/entry.json for /trader-exit. Long side only. It never
+  yet, and writes trader/entry.json for /trader-exit. Bullish by default (a buy
+  or a Call); --direction bear watches for a close BELOW the range low (a
+  Put; the stock is never shorted). It never
   places an order. Use when the user says "tell me when to get in", "watch
   TSLA", "has it broken out", "did it break the opening range", "entry
   signal", "time my entry", "check my watchlist", or after /trader-scanner
@@ -84,6 +86,17 @@ day bar by bar without waiting.
   to 15:15. After a trade closes, look for the next fresh trigger; never chase
   an old breakout.
 
+## Bearish triggers (for a Put)
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check MU --direction bear --write   # first close BELOW the range low
+```
+
+The mirror of the breakout: the first completed bar that closes under the
+opening-range low (or under `--level`). entry.json gets `"direction": "bear"`
+and `"side": "sell"`; trader-exit then plans it as a long Put
+(`--instrument option`). It refuses to plan a bear as a stock.
+
 ## Steps
 
 1. Get the symbol from the user, or run `entry.py watchlist` after
@@ -131,7 +144,8 @@ and the trigger moves to 10:35 AM at 365.75 (the 10:30 bar, 7.98x).
   and can lag. Say so when a minute matters.
 - A signal is information, not an order, and not a promise. Nothing here
   promises winning trades or money.
-- Long side only. v2 plans longs only. If the user wants a short, say that.
+- Stocks are bought, never shorted. A bearish view is a Put: `--direction bear`
+  (or `--side sell`) here, then `/trader-exit --instrument option`.
 - One trigger per setup per day: the first close above. Later closes do not
   reset it.
 - Never call an entry early because a bar looks like it will close above.
@@ -151,5 +165,7 @@ watch: nobody is there to say yes.
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
   user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
   (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
+- No margin, short selling or leverage unless the config allows it and the user confirms. Options: long
+  Calls and long Puts only, through `--instrument option` (or `"allow_options": true`), on the Alpaca
+  paper account, with the user's explicit yes. Never written (sold to open) options.
 - Broker keys live in environment variables or the Claude Desktop config, never in the chat.
